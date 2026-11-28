@@ -1054,6 +1054,14 @@ can be drained. The reader uses SDK I/O independently of Sirius's Parquet caches
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
 
+The admitted SDK pool uses retained host backing supplied by the caller.
+Planning and reading can use separate retained allocations so the plan's
+pool charge survives alongside the reader's. The pool bounds only allocations
+routed through it. Production admission still needs independently derived
+planning and reader block sizes for each supported profile, along with bounds
+for SDK work outside the pools. A pool retired with live allocations or an
+invalid free keeps its backing charged and reports a diagnostic.
+
 ## Key Files
 
 | File | Purpose |

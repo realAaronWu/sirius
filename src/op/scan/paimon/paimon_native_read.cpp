@@ -17,6 +17,7 @@
 #include "op/scan/paimon/paimon_native_read.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "op/scan/paimon/paimon_admitted_pool.hpp"
 #include "yyjson.hpp"
 
 #include <paimon/catalog/identifier.h>
@@ -46,11 +47,18 @@ void check_stop(scan_manager::preparation_stop_token stop)
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
 }
-template <class T>
-T checked(paimon::Result<T>&& result)
+detail::paimon_pool_probe probe_pool(paimon::MemoryPool const& pool)
 {
-  if (!result.ok()) detail::throw_paimon_status(result.status());
-  return std::move(result).value();
+  auto const* admitted = dynamic_cast<detail::paimon_admitted_pool const*>(&pool);
+  if (!admitted) return {};
+  return {admitted, [](void const* opaque) -> detail::paimon_pool_failures {
+            auto counts =
+              static_cast<detail::paimon_admitted_pool const*>(opaque)->failure_counts();
+            return {counts.capacity,
+                    counts.invalid_allocations,
+                    counts.invalid_reallocations,
+                    counts.invalid_frees};
+          }};
 }
 class inline_executor final : public paimon::Executor {
  public:
@@ -188,42 +196,54 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
   owners->executor                              = std::make_shared<inline_executor>();
   auto const& filesystem                        = owners->environment.filesystem;
   if (metadata.snapshot_id) {
+    auto const& planning_pool = owners->environment.planning_pool
+                                  ? owners->environment.planning_pool
+                                  : owners->environment.pool;
+    auto const probe          = probe_pool(*planning_pool);
     paimon::ScanContextBuilder scan(metadata.path);
     if (filesystem) scan.WithFileSystem(filesystem);
-    owners->scan =
-      checked(paimon::TableScan::Create(checked(scan.SetOptions(options)
-                                                  .SetTableSchema(metadata.schema_json)
-                                                  .WithMemoryPool(owners->environment.pool)
-                                                  .WithExecutor(owners->executor)
-                                                  .Finish())));
-    owners->plan = checked(owners->scan->CreatePlan());
+    auto context = detail::checked_paimon_call(probe, [&] {
+      return scan.SetOptions(options)
+        .SetTableSchema(metadata.schema_json)
+        .WithMemoryPool(planning_pool)
+        .WithExecutor(owners->executor)
+        .Finish();
+    });
+    owners->scan = detail::checked_paimon_call(
+      probe, [&] { return paimon::TableScan::Create(std::move(context)); });
+    owners->plan = detail::checked_paimon_call(probe, [&] { return owners->scan->CreatePlan(); });
     if (owners->plan->SnapshotId() != metadata.snapshot_id)
       throw std::runtime_error("Paimon plan changed the retained snapshot");
   }
   check_stop(stop);
+  auto const probe = probe_pool(*owners->environment.pool);
   paimon::ReadContextBuilder read(metadata.path);
   if (filesystem) read.WithFileSystem(filesystem);
-  owners->read =
-    checked(paimon::TableRead::Create(checked(read.WithBranch(metadata.branch)
-                                                .SetTableSchema(metadata.schema_json)
-                                                .SetOptions(options)
-                                                .SetReadFieldIds(ids)
-                                                .WithMemoryPool(owners->environment.pool)
-                                                .WithExecutor(owners->executor)
-                                                .EnablePrefetch(false)
-                                                .EnableMultiThreadRowToBatch(false)
-                                                .EnableLateMaterializing(false)
-                                                .SetReadAheadCacheEnabled(false)
-                                                .EnablePredicateFilter(false)
-                                                .Finish())));
+  auto context = detail::checked_paimon_call(probe, [&] {
+    return read.WithBranch(metadata.branch)
+      .SetTableSchema(metadata.schema_json)
+      .SetOptions(options)
+      .SetReadFieldIds(ids)
+      .WithMemoryPool(owners->environment.pool)
+      .WithExecutor(owners->executor)
+      .EnablePrefetch(false)
+      .EnableMultiThreadRowToBatch(false)
+      .EnableLateMaterializing(false)
+      .SetReadAheadCacheEnabled(false)
+      .EnablePredicateFilter(false)
+      .Finish();
+  });
+  owners->read = detail::checked_paimon_call(
+    probe, [&] { return paimon::TableRead::Create(std::move(context)); });
   check_stop(stop);
   // Initializing the retained schema and projection is required even for empty-at-bind.
   // Never plan "latest" for a null snapshot; later commits cannot make it nonempty.
   if (!metadata.snapshot_id || owners->plan->Splits().empty()) return {};
-  auto reader = checked(owners->read->CreateReader(owners->plan->Splits()));
+  auto reader = detail::checked_paimon_call(
+    probe, [&] { return owners->read->CreateReader(owners->plan->Splits()); });
   try {
     check_stop(stop);
-    return std::make_unique<paimon_batch_cursor>(std::move(reader), owners);
+    return std::make_unique<paimon_batch_cursor>(std::move(reader), owners, probe);
   } catch (...) {
     // Covers a stop or cursor-holder allocation failure before ownership transfer.
     if (reader) {

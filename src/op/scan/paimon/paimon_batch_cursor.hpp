@@ -21,6 +21,8 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <new>
+#include <utility>
 struct ArrowArray;
 struct ArrowSchema;
 namespace paimon {
@@ -30,14 +32,54 @@ class Status;
 namespace sirius::op::scan {
 namespace detail {
 [[noreturn]] void throw_paimon_status(paimon::Status const&);
+struct paimon_pool_failures {
+  uint64_t capacity              = 0;
+  uint64_t invalid_allocations   = 0;
+  uint64_t invalid_reallocations = 0;
+  uint64_t invalid_frees         = 0;
+};
+struct paimon_pool_probe {
+  void const* pool                          = nullptr;
+  paimon_pool_failures (*read)(void const*) = nullptr;
+
+  paimon_pool_failures snapshot() const { return read ? read(pool) : paimon_pool_failures{}; }
+};
+[[noreturn]] void throw_paimon_allocation_failure(paimon_pool_failures before,
+                                                  paimon_pool_failures after,
+                                                  char const* diagnostic,
+                                                  std::exception_ptr original = {});
+[[noreturn]] void throw_paimon_call_failure(paimon::Status const&,
+                                            paimon_pool_probe,
+                                            paimon_pool_failures before);
+
+// One counter snapshot pair belongs to one synchronous SDK call on this lane.
+template <class Call>
+auto checked_paimon_call(paimon_pool_probe probe, Call&& call)
+{
+  auto const before = probe.snapshot();
+  auto result       = [&] {
+    try {
+      return call();
+    } catch (std::bad_alloc const& error) {
+      if (probe.read)
+        throw_paimon_allocation_failure(
+          before, probe.snapshot(), error.what(), std::current_exception());
+      throw;
+    }
+  }();
+  if (!result.ok()) throw_paimon_call_failure(result.status(), probe, before);
+  return std::move(result).value();
 }
+}  // namespace detail
 // Owned by one leased native worker. Calls, including close/destruction, are serialized
 // on that worker; cancellation is requested through the read-only stop token.
 // Planning and read allocations require separate admission BEFORE entering this cursor.
 class paimon_batch_cursor {
  public:
   using consumer = std::function<void(ArrowSchema const&, ArrowArray const&)>;
-  paimon_batch_cursor(std::unique_ptr<paimon::BatchReader>, std::shared_ptr<void> native_owners);
+  paimon_batch_cursor(std::unique_ptr<paimon::BatchReader>,
+                      std::shared_ptr<void> native_owners,
+                      detail::paimon_pool_probe = {});
   ~paimon_batch_cursor();
   paimon_batch_cursor(paimon_batch_cursor const&)            = delete;
   paimon_batch_cursor& operator=(paimon_batch_cursor const&) = delete;
@@ -54,6 +96,7 @@ class paimon_batch_cursor {
   // Reader and all root callbacks are destroyed before pool/module owners.
   std::shared_ptr<void> native_owners_;
   std::unique_ptr<paimon::BatchReader> reader_;
+  detail::paimon_pool_probe pool_probe_;
   std::exception_ptr failure_;
   phase phase_ = phase::active;
 };
