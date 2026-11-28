@@ -1063,6 +1063,16 @@ planning state require their own admission.
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
 
+The admitted SDK pool uses retained host backing supplied by the caller.
+Planning and reading can use separate retained allocations so the plan's
+pool charge survives alongside the reader's. The pool bounds only allocations
+routed through it. Production admission still needs independently derived
+planning and reader block sizes for each supported profile, along with bounds
+for SDK work outside the pools. A pool retired with live allocations or an
+invalid free keeps its backing charged and its SDK module owner live, and
+reports a diagnostic. For this opt-in route, keep the Sirius image resident
+for the lifetime of the process.
+
 ## Key Files
 
 | File | Purpose |
