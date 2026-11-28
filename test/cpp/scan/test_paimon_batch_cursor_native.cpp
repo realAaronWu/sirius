@@ -180,6 +180,7 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   std::function<void(std::string const&, int64_t)> after_read;
   std::function<void(std::string const&)> before_exists;
   std::function<void(std::string const&)> before_list;
+  std::optional<std::pair<std::string, int64_t>> reported_file_size;
   std::string seek_end_unsupported_path;
 
   std::pair<size_t, size_t> live_and_peak() const
@@ -222,6 +223,8 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   }
   paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& path) const override
   {
+    if (reported_file_size && std::filesystem::path(path) == reported_file_size->first)
+      return paimon::FileStatus(path, reported_file_size->second);
     return _upstream->GetFileStatus(path);
   }
   paimon::Status ListDir(std::string const& path,
@@ -733,18 +736,34 @@ TEST_CASE("Paimon caps the bound snapshot before reading from its open stream",
   REQUIRE(local.ok());
   auto filesystem         = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
   unsigned snapshot_reads = 0;
+  unsigned snapshot_opens = 0;
   unsigned data_opens     = 0;
   filesystem->before_read = [&](std::string const& path, int64_t size) {
     if (std::filesystem::path(path) == snapshot) ++snapshot_reads;
     return size;
   };
   filesystem->before_open = [&](std::string const& path, bool) {
+    if (std::filesystem::path(path) == snapshot) ++snapshot_opens;
     if (path.ends_with(".parquet")) ++data_opens;
     return paimon::Status::OK();
   };
-  REQUIRE_THROWS_AS(
-    open_paimon_read(metadata, {0}, {owners, owners->pool, filesystem}, 1, {}, {length - 1}),
-    sirius::scan_manager::preparation_resource_error);
+  auto reject_over_cap = [&] {
+    try {
+      (void)open_paimon_read(
+        metadata, {0}, {owners, owners->pool, filesystem}, 1, {}, {length - 1});
+      FAIL("oversized snapshot was accepted");
+    } catch (sirius::scan_manager::preparation_resource_error const& error) {
+      CHECK(error.bound_exceeded);
+    }
+  };
+  reject_over_cap();
+  CHECK(snapshot_opens == 0);
+  CHECK(snapshot_reads == 0);
+  // The actual handle must still be checked if metadata underestimated its length.
+  filesystem->reported_file_size.emplace(snapshot, static_cast<int64_t>(length - 1));
+  reject_over_cap();
+  filesystem->reported_file_size.reset();
+  REQUIRE(snapshot_opens == 1);
   REQUIRE(snapshot_reads == 0);
   REQUIRE(data_opens == 0);
   REQUIRE(owners->pool->CurrentUsage() == 0);

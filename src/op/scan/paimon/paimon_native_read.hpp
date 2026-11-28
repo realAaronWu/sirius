@@ -37,9 +37,11 @@ struct paimon_native_environment {
 
 struct paimon_native_controls {
   // Optional logical byte cap for a bound numbered snapshot. Requires an explicit,
-  // seekable filesystem and has been verified on LocalFS. The opened handle's size
-  // bounds the snapshot input bytes, independently of the SDK's string allocation,
-  // parsed DOM, schema/hint files and other planning memory.
+  // seekable filesystem and has been verified on LocalFS. Oversized immutable
+  // LocalFS snapshots are refused at the path metadata check, before Open.
+  // For an accepted estimate, the handle's size is checked before any SDK Read.
+  // Stream measurement can buffer internally if the path was replaced. SDK
+  // string allocation, DOM, schema/hints and other planning memory are separate.
   std::optional<uint64_t> max_snapshot_bytes;
 };
 

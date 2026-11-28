@@ -287,14 +287,12 @@ class planning_filesystem final : public paimon::FileSystem {
 
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& path) const override
   {
-    return wrap(path, state_->run([&] { return state_->filesystem->Open(path); }, is_hint(path)));
+    return open(path, [&] { return state_->filesystem->Open(path); });
   }
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(
     paimon::FileStatus const& file) const override
   {
-    return wrap(
-      file.GetPath(),
-      state_->run([&] { return state_->filesystem->Open(file); }, is_hint(file.GetPath())));
+    return open(file.GetPath(), [&] { return state_->filesystem->Open(file); });
   }
   paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& path) const override
   {
@@ -348,9 +346,22 @@ class planning_filesystem final : public paimon::FileSystem {
            file.parent_path() == snapshot_path_.parent_path();
   }
 
-  paimon::Result<std::unique_ptr<paimon::InputStream>> wrap(
-    std::string const& path, paimon::Result<std::unique_ptr<paimon::InputStream>> opened) const
+  template <class Operation>
+  paimon::Result<std::unique_ptr<paimon::InputStream>> open(std::string const& path,
+                                                            Operation&& next) const
   {
+    bool const capped_snapshot =
+      max_snapshot_bytes_ && std::filesystem::path(path) == snapshot_path_;
+    if (capped_snapshot) {
+      // LocalFS obtains the path size without opening the data stream. A buffered
+      // seek on an already opened stream can itself read file data.
+      auto estimate = GetFileStatus(path);
+      if (!estimate.ok()) return estimate.status();
+      auto status =
+        check_snapshot_length(estimate.value().IsDir() ? -1 : estimate.value().GetLen());
+      if (!status.ok()) return status;
+    }
+    auto opened = state_->run(std::forward<Operation>(next), is_hint(path));
     if (!opened.ok()) return opened.status();
     auto stream = std::move(opened).value();
     if (!stream) {
@@ -359,7 +370,7 @@ class planning_filesystem final : public paimon::FileSystem {
       return status;
     }
     std::optional<int64_t> checked_length;
-    if (max_snapshot_bytes_ && std::filesystem::path(path) == snapshot_path_) {
+    if (capped_snapshot) {
       auto status = validate_snapshot(*stream, checked_length);
       if (!status.ok()) {
         (void)stream->Close();
@@ -384,18 +395,21 @@ class planning_filesystem final : public paimon::FileSystem {
     }
     auto length = state_->run([&] { return stream.GetPos(); });
     if (!length.ok()) return length.status();
-    if (length.value() < 0) {
-      auto invalid = paimon::Status::IOError("Invalid Paimon snapshot length");
-      state_->observe(invalid);
-      return invalid;
-    }
-    if (static_cast<uint64_t>(length.value()) > *max_snapshot_bytes_) {
-      auto capacity = paimon::Status::CapacityError("Paimon snapshot exceeds its file size limit");
-      state_->observe(capacity);
-      return capacity;
-    }
+    status = check_snapshot_length(length.value());
+    if (!status.ok()) return status;
     status = state_->run([&] { return stream.Seek(0, paimon::FS_SEEK_SET); });
     if (status.ok()) checked_length = length.value();
+    return status;
+  }
+
+  paimon::Status check_snapshot_length(int64_t length) const
+  {
+    if (length >= 0 && static_cast<uint64_t>(length) <= *max_snapshot_bytes_)
+      return paimon::Status::OK();
+    auto status = length < 0
+                    ? paimon::Status::IOError("Invalid Paimon snapshot length")
+                    : paimon::Status::CapacityError("Paimon snapshot exceeds its file size limit");
+    state_->observe(status);
     return status;
   }
 

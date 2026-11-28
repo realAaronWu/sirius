@@ -11,6 +11,6 @@ Compile [append_many_manifests.cpp](append_many_manifests.cpp) with C++17 agains
 the shared stock SDK and its matching Arrow includes. Add the corresponding SDK
 and compatible Arrow runtime directories to the loader path. Run
 `generator "$PAIMON_SDK_LIB" generate new-root` and
-`generator "$PAIMON_SDK_LIB" verify new-root`. The directory passed to
-`generate` must be empty or absent. The verifier independently reads snapshot 4
+`generator "$PAIMON_SDK_LIB" verify new-root/reference.db/append_many_manifests`.
+The directory passed to `generate` must be absent. The verifier independently reads snapshot 4
 through the SDK and checks the four distinct file names and row values.
