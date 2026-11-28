@@ -141,7 +141,7 @@ TEST_CASE("Admitted arena returns aligned shrink tails to an adjacent free exten
   auto* data = static_cast<char*>(arena.allocate(5000, 64));
   std::memset(data, 0x5a, 5000);
   auto const before = arena.usage();
-  REQUIRE(arena.reallocate(data, 5000, 1024, 64) == data);
+  REQUIRE(arena.reallocate(data, 5000, 1024, 64) == static_cast<void*>(data));
   REQUIRE(arena.usage() < before);
   CHECK(std::all_of(data, data + 1024, [](char value) { return value == 0x5a; }));
   // This extent needs both the newly released tail and the previously free suffix.

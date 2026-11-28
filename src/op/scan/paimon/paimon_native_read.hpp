@@ -40,6 +40,7 @@ struct paimon_native_environment {
 // Each pool bounds only allocations routed through it. Use independently admitted pools to
 // account for planning and read allocations separately while the plan remains live.
 // An admitted pool is exclusive to this serialized worker's native calls while in use.
+// Each admitted pool must hold the same SDK module owner as this environment.
 // An explicit filesystem is shared by planning and reading. No Sirius Parquet cache
 // identity or background prefetch is shared. Native owners outlive reader/root cleanup.
 // Null means validated empty-at-bind or a genuinely empty retained plan, never an SDK error.

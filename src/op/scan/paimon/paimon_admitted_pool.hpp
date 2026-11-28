@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <stdexcept>
 #include <utility>
 
 namespace sirius::op::scan::detail {
@@ -15,8 +16,12 @@ namespace sirius::op::scan::detail {
 // The shared control block and SDK allocations outside the pool require separate accounting.
 class paimon_admitted_pool final : public paimon::MemoryPool {
  public:
-  static std::shared_ptr<paimon_admitted_pool> create(scan_manager::charged_block backing)
+  // The same lifetime owner is supplied to the native read environment.
+  // This opt-in adapter requires the Sirius image to remain resident.
+  static std::shared_ptr<paimon_admitted_pool> create(scan_manager::charged_block backing,
+                                                      std::shared_ptr<void> module_owner)
   {
+    if (!module_owner) throw std::invalid_argument("Paimon admitted pool needs a module pin");
     if (!backing || !backing.retained() ||
         backing.size() > static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max()))
       throw std::bad_alloc();
@@ -27,8 +32,8 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
     if (!object) throw std::bad_alloc();
     auto* extents = static_cast<std::byte*>(storage) + sizeof(paimon_admitted_pool);
     // Keep external ownership until the placement constructor has finished.
-    auto* pool =
-      ::new (object) paimon_admitted_pool({extents, bytes - sizeof(paimon_admitted_pool)});
+    auto* pool = ::new (object) paimon_admitted_pool(
+      {extents, bytes - sizeof(paimon_admitted_pool)}, std::move(module_owner));
     pool->backing_ = std::move(backing);
     return {pool, destroy};
   }
@@ -50,19 +55,26 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
   uint64_t capacity_refusals() const { return failure_counts().capacity; }
   uint64_t peak_live_allocations() const { return arena_.peak_live_allocations(); }
   admitted_arena::failures failure_counts() const { return arena_.failure_counts(); }
+  bool pins_modules(std::shared_ptr<void> const& modules) const noexcept
+  {
+    return !module_owner_.owner_before(modules) && !modules.owner_before(module_owner_);
+  }
   static uint64_t quarantined_pools() noexcept
   {
     return quarantined_count_.load(std::memory_order_relaxed);
   }
 
  private:
-  explicit paimon_admitted_pool(std::span<std::byte> extents) : arena_(extents) {}
+  paimon_admitted_pool(std::span<std::byte> extents, std::shared_ptr<void> module_owner)
+    : arena_(extents), module_owner_(std::move(module_owner))
+  {
+  }
 
   static void destroy(paimon_admitted_pool* pool) noexcept
   {
     if (!pool->arena_.can_release_backing()) {
       // The SDK can store a raw MemoryPool pointer in an outstanding allocation.
-      // Retain this object and its ledger charge for the life of the process.
+      // Retain the object, SDK module pin and ledger charge for the process lifetime.
       // This path must not allocate, even after an allocation failure.
       auto* head = quarantine_.load(std::memory_order_relaxed);
       do {
@@ -76,6 +88,8 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
         stderr);
       return;
     }
+    // Hold both owners past the placement object's SDK base destructor.
+    auto modules = std::move(pool->module_owner_);
     auto backing = std::move(pool->backing_);
     pool->~paimon_admitted_pool();
     backing.release();
@@ -83,6 +97,7 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
 
   scan_manager::charged_block backing_;
   admitted_arena arena_;
+  std::shared_ptr<void> module_owner_;
   paimon_admitted_pool* quarantine_next_ = nullptr;
   inline static std::atomic<paimon_admitted_pool*> quarantine_{nullptr};
   inline static std::atomic<uint64_t> quarantined_count_{0};

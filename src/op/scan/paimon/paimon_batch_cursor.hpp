@@ -37,6 +37,8 @@ struct paimon_pool_failures {
   uint64_t invalid_allocations   = 0;
   uint64_t invalid_reallocations = 0;
   uint64_t invalid_frees         = 0;
+
+  bool operator==(paimon_pool_failures const&) const = default;
 };
 struct paimon_pool_probe {
   void const* pool                          = nullptr;
@@ -44,17 +46,21 @@ struct paimon_pool_probe {
 
   paimon_pool_failures snapshot() const { return read ? read(pool) : paimon_pool_failures{}; }
 };
+enum class paimon_status_encoding : uint8_t { typed, allocation_may_be_invalid };
 [[noreturn]] void throw_paimon_allocation_failure(paimon_pool_failures before,
                                                   paimon_pool_failures after,
                                                   char const* diagnostic,
                                                   std::exception_ptr original = {});
 [[noreturn]] void throw_paimon_call_failure(paimon::Status const&,
                                             paimon_pool_probe,
-                                            paimon_pool_failures before);
+                                            paimon_pool_failures before,
+                                            paimon_status_encoding);
 
 // One counter snapshot pair belongs to one synchronous SDK call on this lane.
 template <class Call>
-auto checked_paimon_call(paimon_pool_probe probe, Call&& call)
+auto checked_paimon_call(paimon_pool_probe probe,
+                         Call&& call,
+                         paimon_status_encoding encoding = paimon_status_encoding::typed)
 {
   auto const before = probe.snapshot();
   auto result       = [&] {
@@ -67,7 +73,7 @@ auto checked_paimon_call(paimon_pool_probe probe, Call&& call)
       throw;
     }
   }();
-  if (!result.ok()) throw_paimon_call_failure(result.status(), probe, before);
+  if (!result.ok()) throw_paimon_call_failure(result.status(), probe, before, encoding);
   return std::move(result).value();
 }
 }  // namespace detail

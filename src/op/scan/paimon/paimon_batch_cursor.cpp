@@ -68,11 +68,21 @@ void detail::throw_paimon_allocation_failure(paimon_pool_failures before,
 }
 void detail::throw_paimon_call_failure(paimon::Status const& status,
                                        paimon_pool_probe probe,
-                                       paimon_pool_failures before)
+                                       paimon_pool_failures before,
+                                       paimon_status_encoding encoding)
 {
-  if (probe.read && status.IsOutOfMemory()) {
-    auto const diagnostic = status.ToString();
-    throw_paimon_allocation_failure(before, probe.snapshot(), diagnostic.c_str());
+  if (probe.read) {
+    // The pinned Avro and Parquet readers can translate exceptions to Invalid.
+    // Require a refusal from this call before treating Invalid as allocation-related.
+    bool const translated =
+      encoding == paimon_status_encoding::allocation_may_be_invalid && status.IsInvalid();
+    if (status.IsOutOfMemory() || translated) {
+      auto const after = probe.snapshot();
+      if (!translated || before != after) {
+        auto const diagnostic = status.ToString();
+        throw_paimon_allocation_failure(before, after, diagnostic.c_str());
+      }
+    }
   }
   throw_paimon_status(status);
 }
@@ -104,8 +114,10 @@ bool paimon_batch_cursor::consume(scan_manager::preparation_stop_token stop,
     if (!detach || max_rows <= 0)
       throw std::invalid_argument("Paimon cursor requires a consumer and positive row limit");
     check_stop(stop);
-    native_roots roots{
-      detail::checked_paimon_call(pool_probe_, [&] { return reader_->NextBatch(); })};
+    native_roots roots{detail::checked_paimon_call(
+      pool_probe_,
+      [&] { return reader_->NextBatch(); },
+      detail::paimon_status_encoding::allocation_may_be_invalid)};
     check_stop(stop);
     if (paimon::BatchReader::IsEofBatch(roots.value)) {
       roots.release();

@@ -1060,7 +1060,9 @@ pool charge survives alongside the reader's. The pool bounds only allocations
 routed through it. Production admission still needs independently derived
 planning and reader block sizes for each supported profile, along with bounds
 for SDK work outside the pools. A pool retired with live allocations or an
-invalid free keeps its backing charged and reports a diagnostic.
+invalid free keeps its backing charged and its SDK module owner live, and
+reports a diagnostic. For this opt-in route, keep the Sirius image resident
+for the lifetime of the process.
 
 ## Key Files
 

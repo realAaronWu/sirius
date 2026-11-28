@@ -310,9 +310,11 @@ TEST_CASE("Paimon cursor classifies each SDK allocation failure from that call a
   using sirius::transparent::classified_execution_error;
   using sirius::transparent::late_failure_cause;
 
-  auto const outcome        = GENERATE(0, 1, 2, 3);
-  auto const returns_status = GENERATE(false, true);
-  CAPTURE(outcome, returns_status);
+  enum class error_encoding { exception, oom_status, invalid_status };
+  auto const outcome = GENERATE(0, 1, 2, 3);
+  auto const encoding =
+    GENERATE(error_encoding::exception, error_encoding::oom_status, error_encoding::invalid_status);
+  CAPTURE(outcome, encoding);
   auto state    = std::make_shared<observation>();
   auto counters = std::make_shared<paimon_pool_failures>(paimon_pool_failures{7, 5, 4, 3});
   // Old refusals and old protocol errors cannot classify a later system OOM.
@@ -320,9 +322,11 @@ TEST_CASE("Paimon cursor classifies each SDK allocation failure from that call a
     if (outcome == 1 || outcome == 2) ++counters->capacity;
     if (outcome == 2) ++counters->invalid_reallocations;
     if (outcome == 3) ++counters->invalid_frees;
-    if (!returns_status) throw std::bad_alloc();
+    if (encoding == error_encoding::exception) throw std::bad_alloc();
   };
-  state->read_status = paimon::Status::OutOfMemory("returned allocation diagnostic");
+  state->read_status = encoding == error_encoding::invalid_status
+                         ? paimon::Status::Invalid("returned allocation diagnostic")
+                         : paimon::Status::OutOfMemory("returned allocation diagnostic");
   paimon_batch_cursor cursor(std::make_unique<reader>(state),
                              counters,
                              {counters.get(), [](void const* data) {
@@ -335,19 +339,25 @@ TEST_CASE("Paimon cursor classifies each SDK allocation failure from that call a
   } catch (preparation_resource_error const& error) {
     REQUIRE(outcome < 2);
     CHECK(error.bound_exceeded == (outcome == 1));
-    CHECK(bool(error.original) == !returns_status);
+    CHECK(bool(error.original) == (encoding == error_encoding::exception));
     first = std::current_exception();
   } catch (classified_execution_error const& error) {
     REQUIRE(outcome >= 2);
     CHECK(error.cause == late_failure_cause::other);
     CHECK(error.reason == "paimon_pool_protocol");
     first = std::current_exception();
+  } catch (std::runtime_error const& error) {
+    REQUIRE(outcome == 0);
+    CHECK(encoding == error_encoding::invalid_status);
+    CHECK(std::string_view(error.what()).find("returned allocation diagnostic") !=
+          std::string_view::npos);
+    first = std::current_exception();
   }
   REQUIRE(first);
   try {
     cursor.consume({}, 2, [](ArrowSchema const&, ArrowArray const&) { FAIL("unexpected batch"); });
     FAIL("expected latched error");
-  } catch (classified_execution_error const&) {
+  } catch (std::runtime_error const&) {
     CHECK(std::current_exception() == first);
   }
   CHECK(state->reads == 1);
