@@ -21,7 +21,8 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
   static std::shared_ptr<paimon_admitted_pool> create(scan_manager::charged_block backing,
                                                       std::shared_ptr<void> module_owner)
   {
-    if (!module_owner) throw std::invalid_argument("Paimon admitted pool needs a module pin");
+    if (!module_owner || module_owner.use_count() == 0)
+      throw std::invalid_argument("Paimon admitted pool needs a module pin");
     if (!backing || !backing.retained() ||
         backing.size() > static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max()))
       throw std::bad_alloc();

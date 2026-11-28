@@ -976,6 +976,12 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
   // The fixture keeps the stock DSOs mapped while the per-query owner is observed separately.
   auto modules                        = std::make_shared<native_fixture>();
   std::weak_ptr<void> module_lifetime = modules;
+  std::shared_ptr<void> unowned_alias(std::shared_ptr<void>{}, modules.get());
+  REQUIRE(unowned_alias);
+  REQUIRE_THROWS_WITH(
+    paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), unowned_alias),
+    "Paimon admitted pool needs a module pin");
+  CHECK(ledger.charged_bytes(key) == 0);
   auto pool =
     paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
   std::shared_ptr<void> wrong_owner(modules.get(), [](void*) {});
