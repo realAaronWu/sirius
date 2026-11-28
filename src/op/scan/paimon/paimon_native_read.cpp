@@ -17,6 +17,7 @@
 #include "op/scan/paimon/paimon_native_read.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "transparent/replay_admission.hpp"
 #include "yyjson.hpp"
 
 #include <paimon/catalog/identifier.h>
@@ -31,12 +32,16 @@
 #include <paimon/table/source/table_read.h>
 #include <paimon/table/source/table_scan.h>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace sirius::op::scan {
@@ -139,6 +144,273 @@ void check_data_table_path(std::string_view path)
     throw std::invalid_argument("Paimon native read requires an ordinary main-branch table");
 }
 
+class planning_io_state {
+ public:
+  planning_io_state(std::shared_ptr<void> modules,
+                    std::shared_ptr<paimon::FileSystem> filesystem,
+                    scan_manager::preparation_stop_token stop)
+    : modules_(std::move(modules)), filesystem(std::move(filesystem)), stop_(std::move(stop))
+  {
+  }
+
+  paimon::Status before_io()
+  {
+    if (!stop_.stop_requested()) return paimon::Status::OK();
+    std::lock_guard lock(mutex_);
+    refused_ = true;
+    return paimon::Status::Cancelled("Paimon planning stopped");
+  }
+
+  void observe(paimon::Status const& status)
+  {
+    if (status.ok()) return;
+    std::lock_guard lock(mutex_);
+    if (!refused_ && !earlier_failure_) earlier_failure_ = status;
+  }
+
+  template <class Work>
+  auto run(Work&& work, bool optional_hint = false) -> std::invoke_result_t<Work>
+  {
+    auto permit = before_io();
+    if (!permit.ok()) return permit;
+    auto result = work();
+    if constexpr (std::is_same_v<decltype(result), paimon::Status>) {
+      observe(result);
+    } else if (!result.ok() && !(optional_hint && result.status().IsNotExist())) {
+      observe(result.status());
+    }
+    return result;
+  }
+
+  // Called only at the settled SDK boundary. The recorded order under mutex is
+  // the causal witness, even when SDK layers replace or swallow a refusal status.
+  void check_result(paimon::Status const& status) const
+  {
+    std::lock_guard lock(mutex_);
+    if (refused_) {
+      if (earlier_failure_) detail::throw_paimon_status(*earlier_failure_);
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    }
+    if (!status.ok()) detail::throw_paimon_status(status);
+  }
+
+ private:
+  // An open stream or its completion can retain this state past the FS wrapper.
+  // Destroy the SDK filesystem before releasing the module pin.
+  std::shared_ptr<void> modules_;
+
+ public:
+  std::shared_ptr<paimon::FileSystem> const filesystem;
+
+ private:
+  scan_manager::preparation_stop_token stop_;
+  mutable std::mutex mutex_;
+  bool refused_ = false;
+  std::optional<paimon::Status> earlier_failure_;
+};
+
+class planning_input_stream final : public paimon::InputStream {
+ public:
+  planning_input_stream(std::unique_ptr<paimon::InputStream> input,
+                        std::shared_ptr<planning_io_state> state,
+                        std::optional<int64_t> checked_length)
+    : state_(std::move(state)), input_(std::move(input)), checked_length_(checked_length)
+  {
+  }
+
+  paimon::Status Close() override
+  {
+    auto status = input_->Close();
+    state_->observe(status);
+    return status;
+  }
+  paimon::Result<int64_t> Length() const override
+  {
+    if (checked_length_) return *checked_length_;
+    return state_->run([&] { return input_->Length(); });
+  }
+  paimon::Result<int64_t> GetPos() const override
+  {
+    return state_->run([&] { return input_->GetPos(); });
+  }
+  paimon::Result<std::string> GetUri() const override
+  {
+    return state_->run([&] { return input_->GetUri(); });
+  }
+  paimon::Status Seek(int64_t offset, paimon::SeekOrigin origin) override
+  {
+    return state_->run([&] { return input_->Seek(offset, origin); });
+  }
+  paimon::Result<int64_t> Read(char* buffer, int64_t size) override
+  {
+    return state_->run([&] { return input_->Read(buffer, size); });
+  }
+  paimon::Result<int64_t> Read(char* buffer, int64_t size, int64_t offset) override
+  {
+    return state_->run([&] { return input_->Read(buffer, size, offset); });
+  }
+  void ReadAsync(char* buffer,
+                 int64_t size,
+                 int64_t offset,
+                 std::function<void(paimon::Status)>&& callback) override
+  {
+    auto permit = state_->before_io();
+    if (!permit.ok()) {
+      callback(std::move(permit));
+      return;
+    }
+    input_->ReadAsync(buffer,
+                      size,
+                      offset,
+                      [state = state_, callback = std::move(callback)](paimon::Status status) {
+                        state->observe(status);
+                        callback(std::move(status));
+                      });
+  }
+
+ private:
+  std::shared_ptr<planning_io_state> state_;
+  std::unique_ptr<paimon::InputStream> input_;
+  std::optional<int64_t> checked_length_;
+};
+
+class planning_filesystem final : public paimon::FileSystem {
+ public:
+  planning_filesystem(std::shared_ptr<planning_io_state> state,
+                      std::filesystem::path snapshot_path,
+                      std::optional<uint64_t> max_snapshot_bytes)
+    : state_(std::move(state)),
+      snapshot_path_(std::move(snapshot_path)),
+      max_snapshot_bytes_(max_snapshot_bytes)
+  {
+  }
+
+  paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& path) const override
+  {
+    return wrap(path, state_->run([&] { return state_->filesystem->Open(path); }, is_hint(path)));
+  }
+  paimon::Result<std::unique_ptr<paimon::InputStream>> Open(
+    paimon::FileStatus const& file) const override
+  {
+    return wrap(
+      file.GetPath(),
+      state_->run([&] { return state_->filesystem->Open(file); }, is_hint(file.GetPath())));
+  }
+  paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& path) const override
+  {
+    return state_->run([&] { return state_->filesystem->GetFileStatus(path); });
+  }
+  paimon::Status ListDir(std::string const& path,
+                         std::vector<paimon::BasicFileStatus>* files) const override
+  {
+    return state_->run([&] { return state_->filesystem->ListDir(path, files); });
+  }
+  paimon::Status ListFileStatus(std::string const& path,
+                                std::vector<paimon::FileStatus>* files) const override
+  {
+    return state_->run([&] { return state_->filesystem->ListFileStatus(path, files); });
+  }
+  paimon::Result<bool> Exists(std::string const& path) const override
+  {
+    return state_->run([&] { return state_->filesystem->Exists(path); });
+  }
+  paimon::Result<std::unique_ptr<paimon::OutputStream>> Create(std::string const&,
+                                                               bool) const override
+  {
+    return read_only();
+  }
+  paimon::Status Mkdirs(std::string const&) const override { return read_only(); }
+  paimon::Status Rename(std::string const&, std::string const&) const override
+  {
+    return read_only();
+  }
+  paimon::Status Delete(std::string const&, bool) const override { return read_only(); }
+
+  void check_result(paimon::Status const& status, bool plan_completed = false) const
+  {
+    if (seek_end_unsupported_)
+      throw std::invalid_argument("Paimon snapshot cap requires a seekable stream");
+    state_->check_result(status);
+    if (plan_completed && max_snapshot_bytes_ && !checked_snapshot_)
+      throw transparent::classified_execution_error(
+        transparent::late_failure_cause::other,
+        "Paimon planning did not open the bound snapshot for size validation",
+        "paimon_snapshot_cap_unverified");
+  }
+
+ private:
+  bool is_hint(std::string const& path) const
+  {
+    // The stock SDK probes optional snapshot hints before falling back to listing.
+    // An absent hint must not hide a later stop that we observed at the boundary.
+    std::filesystem::path const file(path);
+    return (file.filename() == "EARLIEST" || file.filename() == "LATEST") &&
+           file.parent_path() == snapshot_path_.parent_path();
+  }
+
+  paimon::Result<std::unique_ptr<paimon::InputStream>> wrap(
+    std::string const& path, paimon::Result<std::unique_ptr<paimon::InputStream>> opened) const
+  {
+    if (!opened.ok()) return opened.status();
+    auto stream = std::move(opened).value();
+    if (!stream) {
+      auto status = paimon::Status::IOError("Paimon returned an empty input stream");
+      state_->observe(status);
+      return status;
+    }
+    std::optional<int64_t> checked_length;
+    if (max_snapshot_bytes_ && std::filesystem::path(path) == snapshot_path_) {
+      auto status = validate_snapshot(*stream, checked_length);
+      if (!status.ok()) {
+        (void)stream->Close();
+        return status;
+      }
+      checked_snapshot_ = true;
+    }
+    return std::unique_ptr<paimon::InputStream>(
+      std::make_unique<planning_input_stream>(std::move(stream), state_, checked_length));
+  }
+
+  paimon::Status validate_snapshot(paimon::InputStream& stream,
+                                   std::optional<int64_t>& checked_length) const
+  {
+    // Stock LocalFS Length() stats the path again. Seek/Tell measure the opened
+    // handle. Return that exact size to ReadFile so it cannot resize from a
+    // second measurement.
+    auto status = state_->run([&] { return stream.Seek(0, paimon::FS_SEEK_END); });
+    if (!status.ok()) {
+      if (status.IsNotImplemented()) seek_end_unsupported_ = true;
+      return status;
+    }
+    auto length = state_->run([&] { return stream.GetPos(); });
+    if (!length.ok()) return length.status();
+    if (length.value() < 0) {
+      auto invalid = paimon::Status::IOError("Invalid Paimon snapshot length");
+      state_->observe(invalid);
+      return invalid;
+    }
+    if (static_cast<uint64_t>(length.value()) > *max_snapshot_bytes_) {
+      auto capacity = paimon::Status::CapacityError("Paimon snapshot exceeds its file size limit");
+      state_->observe(capacity);
+      return capacity;
+    }
+    status = state_->run([&] { return stream.Seek(0, paimon::FS_SEEK_SET); });
+    if (status.ok()) checked_length = length.value();
+    return status;
+  }
+
+  static paimon::Status read_only()
+  {
+    return paimon::Status::NotImplemented("planning filesystem is read-only");
+  }
+
+  std::shared_ptr<planning_io_state> state_;
+  std::filesystem::path snapshot_path_;
+  std::optional<uint64_t> max_snapshot_bytes_;
+  mutable std::atomic<bool> checked_snapshot_{false};
+  mutable std::atomic<bool> seek_end_unsupported_{false};
+};
+
 struct read_owners {
   paimon_native_environment environment;
   std::shared_ptr<paimon::Executor> executor;
@@ -151,13 +423,17 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
                                                       std::vector<int32_t> const& ids,
                                                       paimon_native_environment environment,
                                                       int64_t max_rows,
-                                                      scan_manager::preparation_stop_token stop)
+                                                      scan_manager::preparation_stop_token stop,
+                                                      paimon_native_controls const& controls)
 {
   check_stop(stop);
   if (!environment.pool || !environment.modules || max_rows <= 0 || ids.empty() ||
       metadata.branch != "main" || metadata.path.empty() || metadata.schema_json.empty() ||
       metadata.schema_id < 0 || (metadata.snapshot_id && *metadata.snapshot_id <= 0))
     throw std::invalid_argument("Paimon read requires retained main metadata, owners and limits");
+  if (controls.max_snapshot_bytes && (!environment.filesystem || !metadata.snapshot_id))
+    throw std::invalid_argument(
+      "Paimon snapshot length limit requires a numbered snapshot and filesystem");
   std::set<int32_t> unique;
   for (auto id : ids)
     if (id < 0 || !unique.insert(id).second)
@@ -189,14 +465,26 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
   auto const& filesystem                        = owners->environment.filesystem;
   if (metadata.snapshot_id) {
     paimon::ScanContextBuilder scan(metadata.path);
-    if (filesystem) scan.WithFileSystem(filesystem);
-    owners->scan =
-      checked(paimon::TableScan::Create(checked(scan.SetOptions(options)
-                                                  .SetTableSchema(metadata.schema_json)
-                                                  .WithMemoryPool(owners->environment.pool)
-                                                  .WithExecutor(owners->executor)
-                                                  .Finish())));
-    owners->plan = checked(owners->scan->CreatePlan());
+    std::shared_ptr<planning_filesystem> planning_fs;
+    if (filesystem) {
+      auto planning_state =
+        std::make_shared<planning_io_state>(owners->environment.modules, filesystem, stop);
+      auto snapshot_path = std::filesystem::path(metadata.path) / "snapshot" /
+                           ("snapshot-" + std::to_string(*metadata.snapshot_id));
+      planning_fs = std::make_shared<planning_filesystem>(
+        planning_state, std::move(snapshot_path), controls.max_snapshot_bytes);
+      scan.WithFileSystem(planning_fs);
+    }
+    auto scanner = paimon::TableScan::Create(checked(scan.SetOptions(options)
+                                                       .SetTableSchema(metadata.schema_json)
+                                                       .WithMemoryPool(owners->environment.pool)
+                                                       .WithExecutor(owners->executor)
+                                                       .Finish()));
+    if (planning_fs) planning_fs->check_result(scanner.status());
+    owners->scan = checked(std::move(scanner));
+    auto plan    = owners->scan->CreatePlan();
+    if (planning_fs) planning_fs->check_result(plan.status(), true);
+    owners->plan = checked(std::move(plan));
     if (owners->plan->SnapshotId() != metadata.snapshot_id)
       throw std::runtime_error("Paimon plan changed the retained snapshot");
   }
