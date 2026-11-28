@@ -354,7 +354,7 @@ TEST_CASE("Paimon cursor classifies each SDK allocation failure from that call a
     FAIL("expected allocation failure");
   } catch (preparation_resource_error const& error) {
     CHECK_FALSE(unproven_invalid);
-    CHECK_FALSE(proven && selected == reason::protocol);
+    CHECK_FALSE((proven && selected == reason::protocol));
     CHECK(error.bound_exceeded == (proven && selected == reason::capacity));
     CHECK(bool(error.original) == (report == representation::owned_exception ||
                                    report == representation::system_exception));
