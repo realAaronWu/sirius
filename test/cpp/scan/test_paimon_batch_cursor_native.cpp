@@ -1501,7 +1501,7 @@ TEST_CASE("Stock Paimon retains the selected manifest error despite a sibling ar
   REQUIRE(local.ok());
   auto filesystem     = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
   unsigned base_opens = 0, delta_opens = 0;
-  filesystem->before_open = [&](std::string const& path) {
+  filesystem->before_open = [&](std::string const& path, bool) {
     if (path.find("/manifest/manifest-list-") == std::string::npos) return paimon::Status::OK();
     if (path.ends_with("-0")) {
       ++base_opens;
