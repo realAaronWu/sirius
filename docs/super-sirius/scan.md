@@ -1072,6 +1072,10 @@ for SDK work outside the pools. A pool retired with live allocations or an
 invalid free keeps its backing charged and its SDK module owner live, and
 reports a diagnostic. For this opt-in route, keep the Sirius image resident
 for the lifetime of the process.
+The pinned SDK can wrap an arena exception as an invalid status. The adapter
+needs both the arena's diagnostic on the selected error and a matching refusal
+from that call to classify it. An out-of-memory status without that provenance
+keeps its ordinary resource classification.
 
 ## Key Files
 

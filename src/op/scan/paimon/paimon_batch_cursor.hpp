@@ -36,9 +36,6 @@ struct paimon_pool_failures {
   uint64_t capacity              = 0;
   uint64_t invalid_allocations   = 0;
   uint64_t invalid_reallocations = 0;
-  uint64_t invalid_frees         = 0;
-
-  bool operator==(paimon_pool_failures const&) const = default;
 };
 struct paimon_pool_probe {
   void const* pool                          = nullptr;
@@ -49,8 +46,8 @@ struct paimon_pool_probe {
 enum class paimon_status_encoding : uint8_t { typed, allocation_may_be_invalid };
 [[noreturn]] void throw_paimon_allocation_failure(paimon_pool_failures before,
                                                   paimon_pool_failures after,
-                                                  char const* diagnostic,
-                                                  std::exception_ptr original = {});
+                                                  std::bad_alloc const&,
+                                                  std::exception_ptr original);
 [[noreturn]] void throw_paimon_call_failure(paimon::Status const&,
                                             paimon_pool_probe,
                                             paimon_pool_failures before,
@@ -68,8 +65,7 @@ auto checked_paimon_call(paimon_pool_probe probe,
       return call();
     } catch (std::bad_alloc const& error) {
       if (probe.read)
-        throw_paimon_allocation_failure(
-          before, probe.snapshot(), error.what(), std::current_exception());
+        throw_paimon_allocation_failure(before, probe.snapshot(), error, std::current_exception());
       throw;
     }
   }();

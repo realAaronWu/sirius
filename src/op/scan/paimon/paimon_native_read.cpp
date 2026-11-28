@@ -62,10 +62,7 @@ detail::paimon_pool_probe probe_pool(paimon::MemoryPool const& pool,
   return {admitted, [](void const* opaque) -> detail::paimon_pool_failures {
             auto counts =
               static_cast<detail::paimon_admitted_pool const*>(opaque)->failure_counts();
-            return {counts.capacity,
-                    counts.invalid_allocations,
-                    counts.invalid_reallocations,
-                    counts.invalid_frees};
+            return {counts.capacity, counts.invalid_allocations, counts.invalid_reallocations};
           }};
 }
 class inline_executor final : public paimon::Executor {

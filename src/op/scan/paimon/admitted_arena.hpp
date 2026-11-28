@@ -14,6 +14,23 @@
 #include <span>
 
 namespace sirius::op::scan::detail {
+// Paimon format readers can catch std::bad_alloc and carry only what() in an
+// Invalid status. Keep a stable diagnostic for each refusal this arena owns.
+class admitted_arena_error final : public std::bad_alloc {
+ public:
+  enum class reason { capacity, protocol };
+  explicit admitted_arena_error(reason cause) noexcept : cause(cause) {}
+
+  static constexpr char const* diagnostic(reason cause) noexcept
+  {
+    return cause == reason::capacity ? "[sirius-admitted-arena:capacity]"
+                                     : "[sirius-admitted-arena:protocol]";
+  }
+  char const* what() const noexcept override { return diagnostic(cause); }
+
+  reason const cause;
+};
+
 // An indexed arena carved from caller-owned backing. All extents and indexes
 // reside in the backing. The owner must keep the arena and its backing live
 // until its last allocation and any allocator callbacks have retired.
@@ -175,10 +192,11 @@ class admitted_arena {
     if (count != UINT64_MAX) ++count;
   }
 
-  [[noreturn]] static void reject(uint64_t& count)
+  [[noreturn]] static void reject(
+    uint64_t& count, admitted_arena_error::reason cause = admitted_arena_error::reason::protocol)
   {
     increment(count);
-    throw std::bad_alloc();
+    throw admitted_arena_error(cause);
   }
 
   void* reserve(uint64_t bytes, size_t alignment)
@@ -186,7 +204,7 @@ class admitted_arena {
     if (!bytes) return nullptr;
     if (bytes > std::numeric_limits<size_t>::max() - prefix ||
         bytes > static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max()))
-      reject(refusals_);
+      reject(refusals_, admitted_arena_error::reason::capacity);
     auto const minimum = prefix + static_cast<size_t>(bytes);
     // Free extents are segregated by floor(log2(extent)). Skip empty lists and
     // those too small even without padding. Only free extents are inspected.
@@ -218,7 +236,7 @@ class admitted_arena {
         return data;
       }
     }
-    reject(refusals_);
+    reject(refusals_, admitted_arena_error::reason::capacity);
   }
 
   void coalesce_next(block* entry) noexcept

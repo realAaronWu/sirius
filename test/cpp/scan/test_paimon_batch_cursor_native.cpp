@@ -1477,3 +1477,53 @@ TEST_CASE("Stock Paimon plan classifies a translated Avro arena refusal",
   planner.reset();
   CHECK(ledger.charged_bytes(key) == 0);
 }
+
+TEST_CASE("Stock Paimon retains the selected manifest error despite a sibling arena refusal",
+          "[paimon_cursor][paimon_pool_corner][paimon_pool_causal_failure]")
+{
+  namespace sm = sirius::scan_manager;
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  constexpr uint64_t bytes = 64 << 10;
+  constexpr sm::unit_key key{1, 0};
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = bytes;
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto permit = ledger.try_acquire_unit(key, bytes);
+  REQUIRE(permit);
+  auto modules = std::make_shared<native_fixture>();
+  auto planner =
+    paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+  auto metadata = fixture_metadata();
+  auto local    = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem     = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  unsigned base_opens = 0, delta_opens = 0;
+  filesystem->before_open = [&](std::string const& path) {
+    if (path.find("/manifest/manifest-list-") == std::string::npos) return paimon::Status::OK();
+    if (path.ends_with("-0")) {
+      ++base_opens;
+      return paimon::Status::Invalid("selected base manifest diagnostic");
+    }
+    if (path.ends_with("-1")) ++delta_opens;
+    return paimon::Status::OK();
+  };
+  try {
+    (void)open_paimon_read(metadata, {0}, {modules, modules->pool, filesystem, planner}, 1, {});
+    FAIL("the base manifest open failed");
+  } catch (sm::preparation_resource_error const& error) {
+    FAIL_CHECK(error.what());
+  } catch (std::runtime_error const& error) {
+    CHECK(std::string_view(error.what()).find("selected base manifest diagnostic") !=
+          std::string_view::npos);
+  }
+  CHECK(base_opens == 1);
+  CHECK(delta_opens == 1);
+  CHECK(planner->capacity_refusals() > 0);
+  CHECK(planner->CurrentUsage() == 0);
+  CHECK(modules->pool->MaxMemoryUsage() == 0);
+  planner.reset();
+  CHECK(ledger.charged_bytes(key) == 0);
+}
