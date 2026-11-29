@@ -1052,13 +1052,16 @@ is checked around SDK calls. An active stock SDK call must complete before it
 can be drained. The reader uses SDK I/O independently of Sirius's Parquet caches.
 
 An explicit planning filesystem checks stop before dispatching each new directory
-probe, file open, or stream operation. The reader continues to check stop at batch
-boundaries. An optional numbered-snapshot input limit rejects an oversized
-immutable LocalFS snapshot before opening its data stream. The accepted path
-size is checked again on the opened handle, before the SDK allocates its input
-string or calls Read. If the path was replaced, measuring the opened handle may
-still buffer data internally. Schema and hint inputs, JSON decoding and retained
-planning state require their own admission.
+probe, file open, or input data or metadata operation. Stream cleanup can finish
+after stop. When a planning operation is refused, an earlier required filesystem
+failure takes precedence. The stock planning path discards snapshot hint errors
+and input Close errors. The reader continues to check stop at batch boundaries.
+An optional numbered-snapshot input limit rejects an oversized immutable LocalFS
+snapshot before opening its data stream. The accepted path size is checked again
+on the opened handle, before the SDK allocates its input string or calls Read.
+If the path was replaced, measuring the opened handle may still buffer data
+internally. Schema and hint inputs, JSON decoding and retained planning state
+require their own admission.
 
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
