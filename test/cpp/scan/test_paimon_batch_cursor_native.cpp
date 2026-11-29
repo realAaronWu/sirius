@@ -98,12 +98,14 @@ class counted_parquet_stream final : public paimon::InputStream {
                          std::shared_ptr<parquet_stream_counts> counts,
                          std::function<int64_t(int64_t)> before_read,
                          std::function<void(int64_t)> after_read,
-                         bool seek_end_unsupported)
+                         bool seek_end_unsupported,
+                         std::function<void()> on_destroy)
     : _input(std::move(input)),
       _counts(std::move(counts)),
       _before_read(std::move(before_read)),
       _after_read(std::move(after_read)),
-      _seek_end_unsupported(seek_end_unsupported)
+      _seek_end_unsupported(seek_end_unsupported),
+      _on_destroy(std::move(on_destroy))
   {
     if (!_counts) return;
     std::lock_guard lock(_counts->mutex);
@@ -114,6 +116,7 @@ class counted_parquet_stream final : public paimon::InputStream {
   {
     _input.reset();
     retire();
+    if (_on_destroy) _on_destroy();
   }
 
   paimon::Status Close() override
@@ -165,6 +168,7 @@ class counted_parquet_stream final : public paimon::InputStream {
   std::function<int64_t(int64_t)> _before_read;
   std::function<void(int64_t)> _after_read;
   bool _seek_end_unsupported;
+  std::function<void()> _on_destroy;
 };
 
 class counted_parquet_filesystem final : public paimon::FileSystem {
@@ -183,6 +187,7 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   std::function<paimon::Status(std::string const&, bool)> before_open;
   std::function<int64_t(std::string const&, int64_t)> before_read;
   std::function<void(std::string const&, int64_t)> after_read;
+  std::function<void(std::string const&)> on_stream_destroy;
   std::function<void(std::string const&)> before_exists;
   std::function<void(std::string const&)> before_list;
   std::optional<std::pair<std::string, int64_t>> reported_file_size;
@@ -259,14 +264,17 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
     if (before_read) read = [hook = before_read, path](int64_t size) { return hook(path, size); };
     std::function<void(int64_t)> bytes_read;
     if (after_read) bytes_read = [hook = after_read, path](int64_t size) { hook(path, size); };
+    std::function<void()> destroy;
+    if (on_stream_destroy) destroy = [hook = on_stream_destroy, path] { hook(path); };
     bool seek_end_unsupported = path == seek_end_unsupported_path;
-    if (!counts && !read && !bytes_read && !seek_end_unsupported) return input;
+    if (!counts && !read && !bytes_read && !seek_end_unsupported && !destroy) return input;
     return std::unique_ptr<paimon::InputStream>(
       std::make_unique<counted_parquet_stream>(std::move(input).value(),
                                                counts,
                                                std::move(read),
                                                std::move(bytes_read),
-                                               seek_end_unsupported));
+                                               seek_end_unsupported,
+                                               std::move(destroy)));
   }
 
   std::shared_ptr<paimon::FileSystem> _upstream;
@@ -1570,4 +1578,81 @@ TEST_CASE("Stock Paimon retains the selected manifest error despite a sibling ar
   CHECK(modules->pool->MaxMemoryUsage() == 0);
   planner.reset();
   CHECK(ledger.charged_bytes(key) == 0);
+}
+
+TEST_CASE("Paimon observed planning stop takes priority over a manifest arena refusal",
+          "[paimon_cursor][paimon_planning_pool_priority]")
+{
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  namespace sm = sirius::scan_manager;
+  auto const use_stop = GENERATE(false, true);
+  auto const separate = GENERATE(false, true);
+  CAPTURE(use_stop, separate);
+  constexpr uint64_t planning_bytes = 64 << 10;
+  constexpr uint64_t read_bytes = 4 << 20;
+  constexpr sm::unit_key planning_key{1, 0};
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = planning_bytes + (separate ? read_bytes : 0);
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, provider.grant_bytes}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto planning_claim = ledger.try_acquire_unit(planning_key, provider.grant_bytes);
+  REQUIRE(planning_claim);
+  auto owners = std::make_shared<native_fixture>();
+  auto allocator = ledger.allocator(planning_claim);
+  auto planner = paimon_admitted_pool::create(allocator.allocate_retained(planning_bytes), owners);
+  auto reader = separate ? paimon_admitted_pool::create(allocator.allocate_retained(read_bytes), owners)
+                         : planner;
+  auto metadata = fixture_metadata();
+  auto local = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  std::stop_source stop;
+  unsigned base_opens = 0, delta_opens = 0;
+  uint64_t refusals_at_base_release = 0;
+  auto const is_manifest_list = [](std::string_view path) {
+    return path.find("/manifest/manifest-list-") != std::string_view::npos;
+  };
+  filesystem->before_open = [&](std::string const& path, bool) {
+    if (is_manifest_list(path)) {
+      if (path.ends_with("-0")) ++base_opens;
+      if (path.ends_with("-1")) ++delta_opens;
+    }
+    return paimon::Status::OK();
+  };
+  filesystem->on_stream_destroy = [&](std::string const& path) {
+    if (is_manifest_list(path) && path.ends_with("-0")) {
+      // The stock Avro input buffer has already been refused at this point.
+      refusals_at_base_release = planner->capacity_refusals();
+      if (use_stop && refusals_at_base_release) stop.request_stop();
+    }
+  };
+  auto const quarantined = paimon_admitted_pool::quarantined_pools();
+  try {
+    (void)open_paimon_read(metadata,
+                          {0},
+                          {owners, reader, filesystem, separate ? planner : nullptr},
+                          1,
+                          sm::preparation_stop_token{stop.get_token()});
+    FAIL("planning unexpectedly opened a reader");
+  } catch (std::system_error const& error) {
+    CHECK(use_stop);
+    CHECK(error.code() == std::errc::operation_canceled);
+  } catch (sm::preparation_resource_error const& error) {
+    CHECK_FALSE(use_stop);
+    CHECK(error.bound_exceeded);
+  }
+  CHECK(base_opens == 1);
+  CHECK(refusals_at_base_release > 0);
+  CHECK(delta_opens == (use_stop ? 0 : 1));
+  CHECK(planner->CurrentUsage() == 0);
+  CHECK(reader->CurrentUsage() == 0);
+  if (separate) CHECK(reader->MaxMemoryUsage() == 0);
+  filesystem.reset();
+  reader.reset();
+  planner.reset();
+  CHECK(ledger.charged_bytes(planning_key) == 0);
+  CHECK(provider.seen->allocated_bytes == 0);
+  CHECK(paimon_admitted_pool::quarantined_pools() == quarantined);
 }
