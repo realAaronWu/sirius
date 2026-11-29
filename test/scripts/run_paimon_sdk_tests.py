@@ -48,7 +48,11 @@ GROUPS = {
             "Paimon admitted multi-file scan preserves backpressure through GPU retirement",
         },
     ),
-    "arrow": ("[arrow_driver]~[paimon_native_gpu]", 44, set()),
+    "arrow": (
+        "[arrow_driver]~[paimon_native_gpu]",
+        44,
+        {"Arrow legacy pull interrupts after an observed stop follow coordinator intent"},
+    ),
 }
 
 
