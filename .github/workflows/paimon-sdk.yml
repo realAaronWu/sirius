@@ -20,6 +20,7 @@ on:
       - "test/cpp/scan/*paimon*"
       - "test/cpp/scan/test_arrow_import_driver.cpp"
       - "test/cpp/integration/data/paimon_conformance/warehouse/**"
+      - "test/cpp/utils/isolated_checkpoint_test.hpp"
       - "test/cpp/utils/sirius_test_env.*"
       - "test/scripts/*paimon_sdk*"
   push:

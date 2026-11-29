@@ -5,7 +5,6 @@
  */
 #pragma once
 #include <catch.hpp>
-#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -13,14 +12,14 @@
 #include <utils/child_process_environment.hpp>
 #include <utils/sirius_test_env.hpp>
 
-#include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 namespace sirius::test {
 using namespace std::chrono_literals;
@@ -31,7 +30,8 @@ struct child_result {
   std::string output;
 };
 
-inline child_result run_test_child(std::string const& test_name, std::string const& variant = {})
+inline child_result run_test_child(std::string const& test_name,
+                                   child_process_environment& environment)
 {
   // The child owns its own runtime. Release the parent's idle GPU pools first.
   // There is no live query/fixture when this helper is entered.
@@ -53,34 +53,34 @@ inline child_result run_test_child(std::string const& test_name, std::string con
       }
     }
   } paused;
-  namespace fs = std::filesystem;
-  static std::atomic<unsigned> next_id{0};
-  auto const output_path =
-    fs::temp_directory_path() / ("sirius_native_lease_child_" + std::to_string(::getpid()) + "_" +
-                                 std::to_string(next_id.fetch_add(1)) + ".log");
-  auto const fd = ::open(output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
-  REQUIRE(fd >= 0);
 
+  auto close_log = [](std::FILE* file) { std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close_log)> log(std::tmpfile(), close_log);
+  REQUIRE(log);
+  auto const fd = ::fileno(log.get());
+  REQUIRE(fd > STDERR_FILENO);
+
+  // The pinned Catch2 returns a failure status for an unmatched exact selector.
   std::vector<std::string> arguments{"sirius_unittest", test_name, "--reporter", "compact"};
   std::vector<char*> argv;
   for (auto& argument : arguments) {
     argv.push_back(argument.data());
   }
   argv.push_back(nullptr);
-  sirius::test::child_process_environment environment(
-    {{"SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT", variant},
-     {"SIRIUS_NATIVE_LEASE_CHILD_CASE", test_name}});
 
   posix_spawn_file_actions_t actions;
   REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+  auto destroy_actions = [](posix_spawn_file_actions_t* actions) {
+    ::posix_spawn_file_actions_destroy(actions);
+  };
+  std::unique_ptr<posix_spawn_file_actions_t, decltype(destroy_actions)> close_actions(
+    &actions, destroy_actions);
   REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0);
   REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0);
   REQUIRE(::posix_spawn_file_actions_addclose(&actions, fd) == 0);
   pid_t pid{};
   auto const spawn_result =
     ::posix_spawn(&pid, "/proc/self/exe", &actions, nullptr, argv.data(), environment.data());
-  (void)::posix_spawn_file_actions_destroy(&actions);
-  (void)::close(fd);
   REQUIRE(spawn_result == 0);
 
   int status      = 0;
@@ -105,15 +105,24 @@ inline child_result run_test_child(std::string const& test_name, std::string con
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   }
 
-  std::ifstream input(output_path);
-  std::ostringstream output;
-  output << input.rdbuf();
-  std::error_code remove_error;
-  fs::remove(output_path, remove_error);
+  REQUIRE(std::fseek(log.get(), 0, SEEK_SET) == 0);
+  std::string output;
+  char buffer[4096];
+  while (auto const count = std::fread(buffer, 1, sizeof(buffer), log.get())) {
+    output.append(buffer, count);
+  }
+  REQUIRE(std::feof(log.get()));
   return {timed_out,
           !timed_out && !wait_error && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
           !timed_out && !wait_error && WIFSIGNALED(status) ? WTERMSIG(status) : -1,
-          output.str()};
+          std::move(output)};
+}
+
+inline child_result run_test_child(std::string const& test_name, std::string const& variant = {})
+{
+  child_process_environment environment({{"SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT", variant},
+                                         {"SIRIUS_NATIVE_LEASE_CHILD_CASE", test_name}});
+  return run_test_child(test_name, environment);
 }
 
 // Concurrency regressions must fail within a bounded time even when std::future destruction joins

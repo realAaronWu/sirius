@@ -17,6 +17,11 @@ GROUPS = {
             "Paimon cursor reads retained snapshot from real append files",
             "Paimon native rejects unsupported selectors before filesystem I/O",
             "Paimon native retires the supplied filesystem before its last module owner",
+            "Paimon admitted pool preserves backing for an outstanding SDK block",
+            "Paimon admitted quarantine retains the native module lifetime",
+            "Stock Paimon admitted pools retire on every reader exit",
+            "Stock Paimon plan classifies a translated Avro arena refusal",
+            "Stock Paimon retains the selected manifest error despite a sibling arena refusal",
         },
     ),
     "worker": (
