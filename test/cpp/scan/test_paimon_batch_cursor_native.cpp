@@ -1018,6 +1018,7 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
   REQUIRE(decision.deferred);
   REQUIRE(decision.c_obtained == 3 * bytes);
   REQUIRE(manager->get_active_reservation_count() == 1);
+  REQUIRE(host_space->get_total_reserved_memory() == 3 * bytes);
   auto permit = ledger.try_acquire_unit(key, bytes);
   REQUIRE(permit);
   // The fixture keeps the stock DSOs mapped while the per-query owner is observed separately.
@@ -1040,6 +1041,22 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
   REQUIRE(cursor->consume({}, 1, [](ArrowSchema const&, ArrowArray const&) {}));
   auto* borrowed_pool = static_cast<paimon::MemoryPool*>(pool.get());
   auto* borrowed_data = leave_live_block ? borrowed_pool->Malloc(96) : nullptr;
+
+  // Prepare a peer statement before the fault. Its admitted pool and already-open
+  // cursor model work that crossed admission before the quarantine publication.
+  sm::test::test_reservation_provider next_provider;
+  next_provider.grant_bytes = 2 * bytes;
+  sm::preparation_ledger next(next_provider);
+  auto peer_owner = std::make_shared<native_fixture>();
+  std::array next_scans{sm::scan_envelope{{{{}, 2 * bytes}}, {}, true}};
+  REQUIRE(next.admit(next_scans, host).deferred);
+  auto next_permit = next.try_acquire_unit(key, 2 * bytes);
+  REQUIRE(next_permit);
+  auto peer =
+    paimon_admitted_pool::create(next.allocator(next_permit).allocate_retained(bytes), peer_owner);
+  auto active = open_paimon_read(fixture_metadata(), {0}, {peer_owner, peer, {}}, 1, {});
+  REQUIRE(active);
+
   pool.reset();
   modules.reset();
   cursor->close();
@@ -1059,29 +1076,58 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
   ledger_owner.reset();
   provider.reset();
   CHECK(manager->get_active_reservation_count() == (leave_live_block ? 1 : 0));
+  CHECK(host_space->get_total_reserved_memory() == (leave_live_block ? 3 * bytes : 0));
   CHECK(resource->get_free_blocks() == initial_free - (leave_live_block ? 1 : 0));
   host_owner.reset();
   CHECK(host_lifetime.expired() == !leave_live_block);
   if (!leave_live_block) return;
 
-  // Use a different statement and verify failure rolls back its attempted pool charge.
-  sm::test::test_reservation_provider next_provider;
-  next_provider.grant_bytes = bytes;
-  sm::preparation_ledger next(next_provider);
-  std::array next_scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
-  REQUIRE(next.admit(next_scans, host).deferred);
-  auto next_permit = next.try_acquire_unit(key, bytes);
-  REQUIRE(next_permit);
-  try {
+  auto const check_quarantine = [](auto&& operation) {
+    try {
+      operation();
+      FAIL("new admitted Paimon work after quarantine must fail");
+    } catch (sirius::transparent::classified_execution_error const& error) {
+      CHECK(error.cause == sirius::transparent::late_failure_cause::other);
+      CHECK(error.reason == "paimon_pool_quarantined");
+    }
+  };
+  check_quarantine([&] {
     (void)paimon_admitted_pool::create(next.allocator(next_permit).allocate_retained(bytes),
-                                       std::make_shared<int>(0));
-    FAIL("creating an admitted pool after quarantine must fail");
-  } catch (sirius::transparent::classified_execution_error const& error) {
-    CHECK(error.cause == sirius::transparent::late_failure_cause::other);
-    CHECK(error.reason == "paimon_pool_quarantined");
-  }
+                                       peer_owner);
+  });
+  CHECK(next.charged_bytes(key) == bytes);
+  CHECK(next_provider.seen->allocated_bytes == bytes);
+
+  auto metadata = fixture_metadata();
+  auto local    = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem         = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  unsigned opens          = 0;
+  filesystem->before_open = [&](std::string const&) {
+    ++opens;
+    return paimon::Status::OK();
+  };
+  check_quarantine(
+    [&] { (void)open_paimon_read(metadata, {0}, {peer_owner, peer, filesystem}, 1, {}); });
+  check_quarantine([&] {
+    (void)open_paimon_read(metadata, {0}, {peer_owner, peer_owner->pool, filesystem, peer}, 1, {});
+  });
+  CHECK(opens == 0);
+  auto stock = open_paimon_read(metadata, {0}, {peer_owner, peer_owner->pool, filesystem}, 1, {});
+  REQUIRE(stock);
+  CHECK(opens > 0);
+
+  std::vector<int64_t> values;
+  while (active->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+    REQUIRE(values.size() < 3);
+    append_ids(schema, array, values);
+  })) {}
+  std::sort(values.begin(), values.end());
+  CHECK(values == std::vector<int64_t>{1, 1, 2});
+  active.reset();
+  CHECK(peer->CurrentUsage() == 0);
+  peer.reset();
   CHECK(next.charged_bytes(key) == 0);
-  CHECK(next_provider.seen->allocated_bytes == 0);
 }
 
 TEST_CASE("Stock Paimon plan classifies a translated Avro arena refusal",
