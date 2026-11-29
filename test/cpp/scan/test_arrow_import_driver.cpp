@@ -17,9 +17,12 @@
 #include "catch.hpp"
 #include "creator/task_creator.hpp"
 #ifdef SIRIUS_PAIMON_LOCAL_MODULE
+#include "op/scan/paimon/paimon_admitted_pool.hpp"
 #include "op/scan/paimon/paimon_arrow_producer.hpp"
 #include "scan/paimon_native_test_fixture.hpp"
+#include "scan/paimon_test_filesystem.hpp"
 
+#include <paimon/fs/file_system_factory.h>
 #include <paimon/reader/batch_reader.h>
 #include <paimon/status.h>
 #endif
@@ -54,6 +57,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <numeric>
 #include <system_error>
@@ -239,14 +243,16 @@ struct harness {
           std::shared_ptr<arrow_batch_producer> other          = {},
           uint64_t quantum                                     = 1,
           std::shared_ptr<physical_check_counters> counters    = {},
-          std::function<void(arrow_import_binding&)> configure = {})
+          std::function<void(arrow_import_binding&)> configure = {},
+          uint64_t native_retained                             = 0)
   {
     auto unique     = std::make_unique<sm::preparation_ledger>(external ? *external : backing);
     auto envelope   = producer->limits().envelope;
     backing.quantum = quantum;
     std::vector scans{arrow_preparation_envelope(*producer)};
     auto w        = envelope.temporary_charge(quantum);
-    auto retained = envelope.retained;
+    auto retained = envelope.retained + native_retained;
+    if (native_retained) scans.front().retained.push_back(native_retained);
     if (other) {
       scans.push_back(arrow_preparation_envelope(*other));
       w = std::max(w, other->limits().envelope.temporary_charge(quantum));
@@ -3644,5 +3650,203 @@ TEST_CASE("Paimon native lane detaches roots before GPU import and cancellation 
   REQUIRE(native_pool->CurrentUsage() == 0);
   REQUIRE(h.backing.seen->allocated_bytes == 0);
   REQUIRE(h.ledger->tracked_units() == 0);
+}
+
+TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU retirement",
+          "[arrow_driver][paimon_native_gpu][paimon_combined_gpu]")
+{
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  using sirius::test::paimon::counted_parquet_filesystem;
+  using sirius::test::paimon::native_fixture;
+  namespace cm       = cucascade::memory;
+  auto const recycle = GENERATE(false, true);
+  CAPTURE(recycle);
+
+  auto metadata = sirius::test::paimon::fixture_metadata();
+  metadata.path = (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data" /
+                   "paimon_planning/append_many_manifests")
+                    .string();
+  metadata.snapshot_id                         = 4;
+  metadata.options["source.split.target-size"] = "128MB";
+  {
+    std::ifstream schema(metadata.path + "/schema/schema-0");
+    REQUIRE(schema.good());
+    std::ostringstream contents;
+    contents << schema.rdbuf();
+    metadata.schema_json = contents.str();
+    auto const options   = metadata.schema_json.find("\"options\": {");
+    REQUIRE(options != std::string::npos);
+    metadata.schema_json.insert(options + std::string_view{"\"options\": {"}.size(),
+                                "\"scan.mode\":\"latest\",\"scan.snapshot-id\":\"1\",");
+  }
+  auto stock = std::make_shared<native_fixture>();
+  std::vector<int64_t> reference;
+  {
+    auto cursor = open_paimon_read(metadata, {0}, {stock, stock->pool, {}}, 1, {});
+    REQUIRE(cursor);
+    while (cursor->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+      REQUIRE(array.length == 1);
+      for (int64_t i = 0; i < schema.n_children; ++i) {
+        auto const& field = *schema.children[i];
+        if (!field.name || std::string_view(field.name) != "id") continue;
+        auto const& column = *array.children[i];
+        REQUIRE(std::string_view(field.format) == "l");
+        REQUIRE(column.null_count == 0);
+        reference.push_back(static_cast<int64_t const*>(column.buffers[1])[column.offset]);
+        return;
+      }
+      FAIL("the stock SDK did not return the id column");
+    })) {}
+    auto sorted = reference;
+    std::sort(sorted.begin(), sorted.end());
+    REQUIRE(sorted == std::vector<int64_t>{1, 2, 3, 4});
+  }
+  auto local = ::paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto const snapshot_path = metadata.path + "/snapshot/snapshot-4";
+  auto const cap           = std::filesystem::file_size(snapshot_path);
+  auto filesystem          = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  std::atomic<unsigned> parquet_opens{0};
+  filesystem->before_open = [&](std::string const& path, bool) {
+    if (path.ends_with(".parquet")) ++parquet_opens;
+    return ::paimon::Status::OK();
+  };
+  std::weak_ptr<void> modules = stock;
+  auto environment            = std::make_shared<paimon_native_environment>();
+  materialization_program program{701, 4, {cudf::data_type{cudf::type_id::INT64}}, 0, false};
+  program.input_types = program.output_types;
+  auto producer       = std::make_shared<paimon_arrow_producer>(
+    program,
+    arrow_copy_limits{1, 8192, 8192},
+    [metadata, environment, cap](int64_t max_rows, sm::preparation_stop_token stop) {
+      return open_paimon_read(
+        metadata, {0}, std::exchange(*environment, {}), max_rows, stop, {cap});
+    });
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* gpu    = manager->get_memory_space(cm::Tier::GPU, 0);
+  auto* host   = manager->get_memory_space(cm::Tier::HOST, 0);
+  REQUIRE(gpu);
+  REQUIRE(host);
+  sm::host_reservation_provider backing(*manager);
+  auto const quantum     = backing.allocation_granularity({cm::Tier::HOST, 0});
+  auto const arena_bytes = ((uint64_t{4} * 1024 * 1024 + quantum - 1) / quantum) * quantum;
+  auto const baseline    = host->get_total_reserved_memory();
+  auto const quarantine  = paimon_admitted_pool::quarantined_pools();
+  {
+    // The recycle branch has a second statement permit so it can reallocate
+    // the native blocks while the first detached input still owns its permit.
+    harness h(producer,
+              program,
+              false,
+              &backing,
+              recycle ? producer : nullptr,
+              quantum,
+              {},
+              {},
+              2 * arena_bytes);
+    constexpr sm::unit_key arenas{999, 0};
+    auto claim = h.ledger->try_acquire_unit(arenas, 2 * arena_bytes);
+    REQUIRE(claim);
+    auto allocator                = h.ledger->allocator(claim);
+    auto plan_block               = allocator.allocate_retained(arena_bytes);
+    auto read_block               = allocator.allocate_retained(arena_bytes);
+    auto* const former_read_block = read_block.data();
+    auto planner                  = paimon_admitted_pool::create(std::move(plan_block), stock);
+    auto reader                   = paimon_admitted_pool::create(std::move(read_block), stock);
+    std::weak_ptr<paimon_admitted_pool> plan_owner = planner, read_owner = reader;
+    *environment = {std::move(stock), std::move(reader), filesystem, std::move(planner)};
+    claim.release();
+
+    std::promise<std::unique_ptr<owned_arrow_scan_info>> first_publication;
+    auto first_input = first_publication.get_future();
+    std::atomic<unsigned> published{0};
+    std::atomic<size_t> pending{0};
+    std::vector<int64_t> actual;
+    rmm::cuda_stream stream;
+    auto materialize = [&](owned_arrow_scan_info const& input) {
+      auto result = h.driver->materialize_metadata_to_table(input, *gpu, stream);
+      auto table  = result.table.view();
+      REQUIRE(table.num_columns() == 1);
+      REQUIRE(table.num_rows() == 1);
+      REQUIRE(table.column(0).type().id() == cudf::type_id::INT64);
+      REQUIRE(table.column(0).null_count() == 0);
+      int64_t value{};
+      REQUIRE(cudaMemcpyAsync(&value,
+                              table.column(0).data<int64_t>(),
+                              sizeof(value),
+                              cudaMemcpyDeviceToHost,
+                              stream.value()) == cudaSuccess);
+      stream.synchronize();
+      actual.push_back(value);
+    };
+    native_worker_run run;
+    auto source      = run.source(*h.driver);
+    source.try_claim = [claim = std::move(source.try_claim), &pending]() mutable {
+      auto result = claim();
+      if (std::holds_alternative<sm::preparation_pending>(result)) ++pending;
+      return result;
+    };
+    run.coordinator.add_source(std::move(source));
+    run.coordinator.after_publication_for_testing([&](auto, auto const& metadata, auto) {
+      auto const& input = dynamic_cast<owned_arrow_scan_info const&>(*metadata);
+      if (++published == 1)
+        first_publication.set_value(input.coalesced_copy());
+      else
+        materialize(input);
+    });
+    run.start();
+    REQUIRE(run.until([&] { return first_input.wait_for(0ms) == std::future_status::ready; }));
+    auto held = first_input.get();
+    CHECK(parquet_opens == 1);
+    CHECK(h.ledger->charged_bytes(arenas) == 2 * arena_bytes);
+    CHECK(h.ledger->permits_in_flight() == 1);
+    REQUIRE_FALSE(plan_owner.expired());
+    REQUIRE_FALSE(read_owner.expired());
+    CHECK(plan_owner.lock()->MaxMemoryUsage() > 0);
+    CHECK(read_owner.lock()->MaxMemoryUsage() > 0);
+    auto pending_before = pending.load();
+    run.coordinator.wake_for_testing();
+    REQUIRE(run.until([&] { return pending > pending_before; }));
+    CHECK(published == 1);
+    CHECK(parquet_opens == 1);
+    if (recycle) {
+      run.coordinator.request_stop(sm::stop_reason::normal_eos);
+      REQUIRE(run.until([&] { return run.quiescent(); }));
+      CHECK(h.ledger->charged_bytes(arenas) == 0);
+      CHECK(plan_owner.expired());
+      CHECK(read_owner.expired());
+      CHECK(filesystem->live_and_peak().first == 0);
+      auto replacement_claim = h.ledger->try_acquire_unit(arenas, 2 * arena_bytes);
+      REQUIRE(replacement_claim);
+      auto reuse  = h.ledger->allocator(replacement_claim);
+      auto first  = reuse.allocate_retained(arena_bytes);
+      auto second = reuse.allocate_retained(arena_bytes);
+      REQUIRE((first.data() == former_read_block || second.data() == former_read_block));
+      std::memset(first.data(), 0xAB, first.size());
+      std::memset(second.data(), 0xAB, second.size());
+      materialize(*held);
+      CHECK(actual == std::vector<int64_t>{reference.front()});
+    } else {
+      materialize(*held);
+    }
+    held.reset();
+    REQUIRE(run.until([&] { return run.quiescent(); }));
+    run.coordinator.drain();
+    CHECK_FALSE(run.completion.has_error());
+    if (!recycle) {
+      std::sort(actual.begin(), actual.end());
+      std::sort(reference.begin(), reference.end());
+      CHECK(actual == reference);
+      CHECK(published == 4);
+      CHECK(parquet_opens == 4);
+    }
+    CHECK(filesystem->live_and_peak().first == 0);
+    CHECK(h.ledger->charged_bytes(arenas) == 0);
+    h.ledger->retire_unit(arenas);
+    check_native_ledger(h);
+    CHECK(modules.expired());
+    CHECK(paimon_admitted_pool::quarantined_pools() == quarantine);
+  }
+  CHECK(host->get_total_reserved_memory() == baseline);
 }
 #endif

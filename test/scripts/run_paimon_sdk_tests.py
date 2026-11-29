@@ -41,10 +41,11 @@ GROUPS = {
     ),
     "gpu": (
         "[paimon_worker_handoff],[paimon_native_gpu]",
-        2,
+        3,
         {
             "Paimon worker holds its next claim until detached data retires on another lane",
             "Paimon native lane detaches roots before GPU import and cancellation drain",
+            "Paimon admitted multi-file scan preserves backpressure through GPU retirement",
         },
     ),
     "arrow": ("[arrow_driver]~[paimon_native_gpu]", 44, set()),
