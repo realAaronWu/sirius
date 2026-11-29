@@ -98,12 +98,16 @@ class counted_parquet_stream final : public paimon::InputStream {
                          std::shared_ptr<parquet_stream_counts> counts,
                          std::function<int64_t(int64_t)> before_read,
                          std::function<void(int64_t)> after_read,
+                         std::function<paimon::Status()> before_stream_read,
+                         std::function<paimon::Status()> after_close,
                          bool seek_end_unsupported,
                          std::function<void()> on_destroy)
     : _input(std::move(input)),
       _counts(std::move(counts)),
       _before_read(std::move(before_read)),
       _after_read(std::move(after_read)),
+      _before_stream_read(std::move(before_stream_read)),
+      _after_close(std::move(after_close)),
       _seek_end_unsupported(seek_end_unsupported),
       _on_destroy(std::move(on_destroy))
   {
@@ -122,8 +126,9 @@ class counted_parquet_stream final : public paimon::InputStream {
   paimon::Status Close() override
   {
     auto status = _input->Close();
-    if (status.ok()) retire();
-    return status;
+    if (!status.ok()) return status;
+    retire();
+    return _after_close ? _after_close() : status;
   }
 
   paimon::Status Seek(int64_t offset, paimon::SeekOrigin origin) override
@@ -135,6 +140,10 @@ class counted_parquet_stream final : public paimon::InputStream {
   paimon::Result<int64_t> GetPos() const override { return _input->GetPos(); }
   paimon::Result<int64_t> Read(char* buffer, int64_t size) override
   {
+    if (_before_stream_read) {
+      auto status = _before_stream_read();
+      if (!status.ok()) return status;
+    }
     auto result = _input->Read(buffer, _before_read ? _before_read(size) : size);
     if (_after_read && result.ok()) _after_read(result.value());
     return result;
@@ -167,6 +176,8 @@ class counted_parquet_stream final : public paimon::InputStream {
   std::shared_ptr<parquet_stream_counts> _counts;
   std::function<int64_t(int64_t)> _before_read;
   std::function<void(int64_t)> _after_read;
+  std::function<paimon::Status()> _before_stream_read;
+  std::function<paimon::Status()> _after_close;
   bool _seek_end_unsupported;
   std::function<void()> _on_destroy;
 };
@@ -187,6 +198,8 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   std::function<paimon::Status(std::string const&, bool)> before_open;
   std::function<int64_t(std::string const&, int64_t)> before_read;
   std::function<void(std::string const&, int64_t)> after_read;
+  std::function<paimon::Status(std::string const&)> before_stream_read;
+  std::function<paimon::Status(std::string const&)> after_close;
   std::function<void(std::string const&)> on_stream_destroy;
   std::function<void(std::string const&)> before_exists;
   std::function<void(std::string const&)> before_list;
@@ -264,15 +277,23 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
     if (before_read) read = [hook = before_read, path](int64_t size) { return hook(path, size); };
     std::function<void(int64_t)> bytes_read;
     if (after_read) bytes_read = [hook = after_read, path](int64_t size) { hook(path, size); };
+    std::function<paimon::Status()> read_fault;
+    if (before_stream_read) read_fault = [hook = before_stream_read, path] { return hook(path); };
+    std::function<paimon::Status()> close_fault;
+    if (after_close) close_fault = [hook = after_close, path] { return hook(path); };
     std::function<void()> destroy;
     if (on_stream_destroy) destroy = [hook = on_stream_destroy, path] { hook(path); };
     bool seek_end_unsupported = path == seek_end_unsupported_path;
-    if (!counts && !read && !bytes_read && !seek_end_unsupported && !destroy) return input;
+    if (!counts && !read && !bytes_read && !read_fault && !close_fault && !seek_end_unsupported &&
+        !destroy)
+      return input;
     return std::unique_ptr<paimon::InputStream>(
       std::make_unique<counted_parquet_stream>(std::move(input).value(),
                                                counts,
                                                std::move(read),
                                                std::move(bytes_read),
+                                               std::move(read_fault),
+                                               std::move(close_fault),
                                                seek_end_unsupported,
                                                std::move(destroy)));
   }
@@ -999,7 +1020,7 @@ TEST_CASE("Paimon planning preserves stop provenance across snapshot hint fallba
   auto local = paimon::FileSystemFactory::Get("local", metadata.path, {});
   REQUIRE(local.ok());
   auto filesystem      = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
-  auto const operation = GENERATE(as<std::string>{}, "Exists", "ListDir", "hint I/O failure");
+  auto const operation = GENERATE(as<std::string>{}, "Exists", "ListDir");
   CAPTURE(operation);
   std::promise<void> entered, release;
   auto blocked              = entered.get_future();
@@ -1023,9 +1044,8 @@ TEST_CASE("Paimon planning preserves stop provenance across snapshot hint fallba
   filesystem->before_list = [&](std::string const& path) {
     gate("ListDir", std::filesystem::path(path) == snapshots);
   };
-  filesystem->before_open = [&](std::string const& path, bool) {
-    if (gate("hint I/O failure", std::filesystem::path(path) == snapshots / "EARLIEST"))
-      return paimon::Status::IOError("earlier snapshot hint I/O witness");
+  filesystem->before_open = [&](std::string const&, bool) {
+    if (gate_reached) ++later_dispatches;
     return paimon::Status::OK();
   };
   std::stop_source stop;
@@ -1046,14 +1066,173 @@ TEST_CASE("Paimon planning preserves stop provenance across snapshot hint fallba
     (void)planning.get();
     FAIL("planning returned a cursor or EOF after stop");
   } catch (std::system_error const& error) {
-    CHECK(operation != "hint I/O failure");
     CHECK(error.code() == std::errc::operation_canceled);
-  } catch (std::runtime_error const& error) {
-    CHECK(operation == "hint I/O failure");
-    CHECK(std::string_view(error.what()).find("earlier snapshot hint I/O witness") !=
-          std::string_view::npos);
   }
   CHECK(later_dispatches == 0);
+  CHECK(owners->pool->CurrentUsage() == 0);
+}
+
+TEST_CASE("Paimon ignores snapshot hint I/O errors across planning stop",
+          "[paimon_cursor][paimon_native][paimon_planning_io][paimon_planning_ignored_io]")
+{
+  using namespace sirius::op::scan;
+  enum class fault { earliest_open, latest_open, latest_read };
+  auto const operation    = GENERATE(fault::earliest_open, fault::latest_open, fault::latest_read);
+  bool const request_stop = GENERATE(false, true);
+  CAPTURE(static_cast<int>(operation), request_stop);
+  auto owners          = std::make_shared<native_fixture>();
+  auto metadata        = fixture_metadata();
+  auto const snapshots = std::filesystem::path(metadata.path) / "snapshot";
+  auto const hint      = snapshots / (operation == fault::earliest_open ? "EARLIEST" : "LATEST");
+  auto local           = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  std::stop_source stop;
+  unsigned hint_opens     = 0;
+  unsigned faults         = 0;
+  unsigned fallback_lists = 0;
+  auto fail_hint          = [&] {
+    // Stop inside the last admitted retry, before the SDK dispatches its directory fallback.
+    if (++faults == 3 && request_stop) stop.request_stop();
+    return paimon::Status::IOError("ignored snapshot hint I/O witness");
+  };
+  filesystem->before_open = [&](std::string const& path, bool) {
+    if (std::filesystem::path(path) == hint) {
+      ++hint_opens;
+      if (operation != fault::latest_read) return fail_hint();
+    }
+    return paimon::Status::OK();
+  };
+  filesystem->before_stream_read = [&](std::string const& path) {
+    if (operation == fault::latest_read && std::filesystem::path(path) == hint) return fail_hint();
+    return paimon::Status::OK();
+  };
+  filesystem->before_list = [&](std::string const& path) {
+    if (std::filesystem::path(path) == snapshots && faults == 3) ++fallback_lists;
+  };
+
+  try {
+    auto cursor = open_paimon_read(metadata,
+                                   {0},
+                                   {owners, owners->pool, filesystem},
+                                   1,
+                                   sirius::scan_manager::preparation_stop_token{stop.get_token()});
+    CHECK_FALSE(request_stop);
+    REQUIRE(cursor);
+    std::vector<int64_t> rows;
+    while (cursor->consume(
+      {}, 1, [&](auto const& schema, auto const& batch) { append_ids(schema, batch, rows); })) {}
+    std::sort(rows.begin(), rows.end());
+    CHECK(rows == std::vector<int64_t>{1, 1, 2});
+  } catch (std::system_error const& error) {
+    CHECK(request_stop);
+    CHECK(error.code() == std::errc::operation_canceled);
+  } catch (std::runtime_error const& error) {
+    FAIL_CHECK("hint I/O reached the caller: " << error.what());
+  }
+  CHECK(hint_opens == 3);
+  CHECK(faults == 3);
+  CHECK(fallback_lists == (request_stop ? 0 : 1));
+  CHECK(owners->pool->CurrentUsage() == 0);
+}
+
+TEST_CASE("Paimon ignores snapshot stream Close errors across planning stop",
+          "[paimon_cursor][paimon_native][paimon_planning_io][paimon_planning_ignored_io]")
+{
+  using namespace sirius::op::scan;
+  bool const request_stop = GENERATE(false, true);
+  CAPTURE(request_stop);
+  auto owners         = std::make_shared<native_fixture>();
+  auto metadata       = fixture_metadata();
+  auto const snapshot = std::filesystem::path(metadata.path) / "snapshot/snapshot-1";
+  auto local          = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  std::stop_source stop;
+  unsigned closes         = 0;
+  unsigned manifest_opens = 0;
+  // ReadFile explicitly closes the numbered snapshot stream and discards the status.
+  filesystem->after_close = [&](std::string const& path) {
+    if (std::filesystem::path(path) != snapshot) return paimon::Status::OK();
+    ++closes;
+    if (request_stop) stop.request_stop();
+    return paimon::Status::IOError("ignored snapshot Close witness");
+  };
+  filesystem->before_open = [&](std::string const& path, bool) {
+    if (path.starts_with(metadata.path + "/manifest/")) ++manifest_opens;
+    return paimon::Status::OK();
+  };
+
+  try {
+    auto cursor = open_paimon_read(metadata,
+                                   {0},
+                                   {owners, owners->pool, filesystem},
+                                   1,
+                                   sirius::scan_manager::preparation_stop_token{stop.get_token()});
+    CHECK_FALSE(request_stop);
+    REQUIRE(cursor);
+    std::vector<int64_t> rows;
+    while (cursor->consume(
+      {}, 1, [&](auto const& schema, auto const& batch) { append_ids(schema, batch, rows); })) {}
+    std::sort(rows.begin(), rows.end());
+    CHECK(rows == std::vector<int64_t>{1, 1, 2});
+  } catch (std::system_error const& error) {
+    CHECK(request_stop);
+    CHECK(error.code() == std::errc::operation_canceled);
+  } catch (std::runtime_error const& error) {
+    FAIL_CHECK("snapshot Close error reached the caller: " << error.what());
+  }
+  CHECK(closes == 1);
+  if (request_stop) {
+    CHECK(manifest_opens == 0);
+  } else {
+    CHECK(manifest_opens > 0);
+  }
+  CHECK(owners->pool->CurrentUsage() == 0);
+}
+
+TEST_CASE("Paimon preserves a manifest read error before a refused planning open",
+          "[paimon_cursor][paimon_native][paimon_planning_io][paimon_planning_ignored_io]")
+{
+  using namespace sirius::op::scan;
+  bool const request_stop = GENERATE(false, true);
+  CAPTURE(request_stop);
+  auto owners          = std::make_shared<native_fixture>();
+  auto metadata        = fixture_metadata();
+  metadata.snapshot_id = 2;
+  auto local           = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem        = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  auto const list_prefix = metadata.path + "/manifest/manifest-list-";
+  std::stop_source stop;
+  unsigned list_opens     = 0;
+  unsigned faults         = 0;
+  filesystem->before_open = [&](std::string const& path, bool) {
+    if (path.starts_with(list_prefix)) ++list_opens;
+    return paimon::Status::OK();
+  };
+  filesystem->before_stream_read = [&](std::string const& path) {
+    if (!path.starts_with(list_prefix) || list_opens != 1) return paimon::Status::OK();
+    ++faults;
+    if (request_stop) stop.request_stop();
+    return paimon::Status::IOError("required manifest read witness");
+  };
+
+  try {
+    (void)open_paimon_read(metadata,
+                           {0},
+                           {owners, owners->pool, filesystem},
+                           1,
+                           sirius::scan_manager::preparation_stop_token{stop.get_token()});
+    FAIL("planning returned after a required manifest read failed");
+  } catch (std::system_error const& error) {
+    FAIL_CHECK("manifest read error was replaced by " << error.what());
+  } catch (std::runtime_error const& error) {
+    CHECK(std::string_view(error.what()).find("required manifest read witness") !=
+          std::string_view::npos);
+  }
+  CHECK(faults == 1);
+  CHECK(list_opens == (request_stop ? 1 : 2));
   CHECK(owners->pool->CurrentUsage() == 0);
 }
 

@@ -178,14 +178,15 @@ class planning_io_state {
   }
 
   template <class Work>
-  auto run(Work&& work, bool optional_hint = false) -> std::invoke_result_t<Work>
+  auto run(Work&& work, bool record_failure = true) -> std::invoke_result_t<Work>
   {
     auto permit = before_io();
     if (!permit.ok()) return permit;
     auto result = work();
+    if (!record_failure) return result;
     if constexpr (std::is_same_v<decltype(result), paimon::Status>) {
       observe(result);
-    } else if (!result.ok() && !(optional_hint && result.status().IsNotExist())) {
+    } else if (!result.ok()) {
       observe(result.status());
     }
     return result;
@@ -221,41 +222,45 @@ class planning_input_stream final : public paimon::InputStream {
  public:
   planning_input_stream(std::unique_ptr<paimon::InputStream> input,
                         std::shared_ptr<planning_io_state> state,
-                        std::optional<int64_t> checked_length)
-    : state_(std::move(state)), input_(std::move(input)), checked_length_(checked_length)
+                        std::optional<int64_t> checked_length,
+                        bool record_failure)
+    : state_(std::move(state)),
+      input_(std::move(input)),
+      checked_length_(checked_length),
+      record_failure_(record_failure)
   {
   }
 
   paimon::Status Close() override
   {
-    auto status = input_->Close();
-    state_->observe(status);
-    return status;
+    // The pinned SDK discards input Close status in ReadFile. Avro retires its
+    // input through destruction. Always allow close so stop can drain the stream.
+    return input_->Close();
   }
   paimon::Result<int64_t> Length() const override
   {
     if (checked_length_) return *checked_length_;
-    return state_->run([&] { return input_->Length(); });
+    return state_->run([&] { return input_->Length(); }, record_failure_);
   }
   paimon::Result<int64_t> GetPos() const override
   {
-    return state_->run([&] { return input_->GetPos(); });
+    return state_->run([&] { return input_->GetPos(); }, record_failure_);
   }
   paimon::Result<std::string> GetUri() const override
   {
-    return state_->run([&] { return input_->GetUri(); });
+    return state_->run([&] { return input_->GetUri(); }, record_failure_);
   }
   paimon::Status Seek(int64_t offset, paimon::SeekOrigin origin) override
   {
-    return state_->run([&] { return input_->Seek(offset, origin); });
+    return state_->run([&] { return input_->Seek(offset, origin); }, record_failure_);
   }
   paimon::Result<int64_t> Read(char* buffer, int64_t size) override
   {
-    return state_->run([&] { return input_->Read(buffer, size); });
+    return state_->run([&] { return input_->Read(buffer, size); }, record_failure_);
   }
   paimon::Result<int64_t> Read(char* buffer, int64_t size, int64_t offset) override
   {
-    return state_->run([&] { return input_->Read(buffer, size, offset); });
+    return state_->run([&] { return input_->Read(buffer, size, offset); }, record_failure_);
   }
   void ReadAsync(char* buffer,
                  int64_t size,
@@ -270,8 +275,10 @@ class planning_input_stream final : public paimon::InputStream {
     input_->ReadAsync(buffer,
                       size,
                       offset,
-                      [state = state_, callback = std::move(callback)](paimon::Status status) {
-                        state->observe(status);
+                      [state          = state_,
+                       record_failure = record_failure_,
+                       callback       = std::move(callback)](paimon::Status status) {
+                        if (record_failure) state->observe(status);
                         callback(std::move(status));
                       });
   }
@@ -280,6 +287,7 @@ class planning_input_stream final : public paimon::InputStream {
   std::shared_ptr<planning_io_state> state_;
   std::unique_ptr<paimon::InputStream> input_;
   std::optional<int64_t> checked_length_;
+  bool record_failure_;
 };
 
 class planning_filesystem final : public paimon::FileSystem {
@@ -348,8 +356,8 @@ class planning_filesystem final : public paimon::FileSystem {
  private:
   bool is_hint(std::string const& path) const
   {
-    // The stock SDK probes optional snapshot hints before falling back to listing.
-    // An absent hint must not hide a later stop that we observed at the boundary.
+    // SnapshotManager::ReadHint retries and discards any ReadFile error before
+    // falling back to listing. Admission still applies to these operations.
     std::filesystem::path const file(path);
     return (file.filename() == "EARLIEST" || file.filename() == "LATEST") &&
            file.parent_path() == snapshot_path_.parent_path();
@@ -370,12 +378,13 @@ class planning_filesystem final : public paimon::FileSystem {
         check_snapshot_length(estimate.value().IsDir() ? -1 : estimate.value().GetLen());
       if (!status.ok()) return status;
     }
-    auto opened = state_->run(std::forward<Operation>(next), is_hint(path));
+    bool const record_failure = !is_hint(path);
+    auto opened               = state_->run(std::forward<Operation>(next), record_failure);
     if (!opened.ok()) return opened.status();
     auto stream = std::move(opened).value();
     if (!stream) {
       auto status = paimon::Status::IOError("Paimon returned an empty input stream");
-      state_->observe(status);
+      if (record_failure) state_->observe(status);
       return status;
     }
     std::optional<int64_t> checked_length;
@@ -387,8 +396,8 @@ class planning_filesystem final : public paimon::FileSystem {
       }
       checked_snapshot_ = true;
     }
-    return std::unique_ptr<paimon::InputStream>(
-      std::make_unique<planning_input_stream>(std::move(stream), state_, checked_length));
+    return std::unique_ptr<paimon::InputStream>(std::make_unique<planning_input_stream>(
+      std::move(stream), state_, checked_length, record_failure));
   }
 
   paimon::Status validate_snapshot(paimon::InputStream& stream,
@@ -415,6 +424,8 @@ class planning_filesystem final : public paimon::FileSystem {
   {
     if (length >= 0 && static_cast<uint64_t>(length) <= *max_snapshot_bytes_)
       return paimon::Status::OK();
+    // Without a refusal, bound_exceeded relies on the pinned SDK propagating
+    // this CapacityError from Open to CreatePlan, as covered by the cap tests.
     auto status = length < 0
                     ? paimon::Status::IOError("Invalid Paimon snapshot length")
                     : paimon::Status::CapacityError("Paimon snapshot exceeds its file size limit");
