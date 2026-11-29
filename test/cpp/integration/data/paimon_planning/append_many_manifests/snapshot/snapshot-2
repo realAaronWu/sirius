@@ -1,0 +1,17 @@
+{
+    "version": 3,
+    "uuid": "d53ef50c-af9b-4a91-89a8-f6065ef72ffd",
+    "id": 2,
+    "schemaId": 0,
+    "baseManifestList": "manifest-list-c5a43d04-12ae-4b31-8df1-981b9f13aea5-0",
+    "baseManifestListSize": 1184,
+    "deltaManifestList": "manifest-list-c5a43d04-12ae-4b31-8df1-981b9f13aea5-1",
+    "deltaManifestListSize": 1184,
+    "commitUser": "sirius-append-manifests-2",
+    "commitIdentifier": 9223372036854775807,
+    "commitKind": "APPEND",
+    "timeMillis": 1795879253034,
+    "totalRecordCount": 2,
+    "deltaRecordCount": 1,
+    "nextRowId": 0
+}
