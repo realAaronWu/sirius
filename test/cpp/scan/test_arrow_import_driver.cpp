@@ -60,6 +60,7 @@
 #include <filesystem>
 #include <future>
 #include <numeric>
+#include <optional>
 #include <system_error>
 #include <thread>
 
@@ -171,7 +172,7 @@ class pull_producer final : public arrow_batch_producer {
   std::vector<int> rows{3};
   std::function<void()> on_normalize;
   std::function<void()> before_next;
-  std::function<void()> before_stop_check;
+  std::function<void(sm::preparation_stop_token)> before_stop_check;
   std::function<void(ArrowSchema&, ArrowArray&)> observe_tree;
   std::shared_ptr<owned_arrow_batch> next_batch;
   sm::unit_envelope envelope{{8192}, 0};
@@ -180,8 +181,6 @@ class pull_producer final : public arrow_batch_producer {
   size_t cursor  = 0;
   int preflights = 0, calls = 0, closes = 0;
   bool ready = true, cancelled = false, wrong_schema = false, fail_read = false;
-  // Legacy producers reported a token stop as an interrupt; the driver must still classify it.
-  bool legacy_interrupt_on_stop           = false;
   sm::preparation_execution_domain domain = sm::preparation_execution_domain::query_owner;
   std::thread::id owner                   = std::this_thread::get_id();
   sm::preparation_execution_domain execution_domain() const noexcept override { return domain; }
@@ -198,11 +197,9 @@ class pull_producer final : public arrow_batch_producer {
       owner = std::this_thread::get_id();
     if (owner != std::this_thread::get_id()) throw std::logic_error("wrong pull owner");
     ++calls;
-    if (before_stop_check) before_stop_check();
-    if (stop.stop_requested()) {
-      if (legacy_interrupt_on_stop) throw duckdb::InterruptException();
+    if (before_stop_check) before_stop_check(stop);
+    if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-    }
     if (cancelled) throw duckdb::InterruptException();
     if (before_next) before_next();
     if (fail_read) throw std::runtime_error("pull failed");
@@ -2714,19 +2711,28 @@ TEST_CASE("Arrow independent cancellation survives a later coordinator normal st
 TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinator intent",
           "[arrow_driver][arrow_stop]")
 {
-  enum class mode { normal_eos, user_cancel, failure_induced, no_token_interrupt };
-  auto which =
-    GENERATE(mode::normal_eos, mode::user_cancel, mode::failure_induced, mode::no_token_interrupt);
+  auto expected_stop = GENERATE(as<std::optional<sm::stop_reason>>{},
+                                sm::stop_reason::normal_eos,
+                                sm::stop_reason::user_cancel,
+                                sm::stop_reason::failure_induced,
+                                std::nullopt);
+  CAPTURE(expected_stop);
   sirius::test::preparation::hold reading;
-  auto pull                      = std::make_shared<pull_producer>();
-  pull->rows                     = {3, 3};
-  pull->domain                   = sm::preparation_execution_domain::native_reader;
-  pull->legacy_interrupt_on_stop = true;
+  auto pull    = std::make_shared<pull_producer>();
+  pull->rows   = {3, 3};
+  pull->domain = sm::preparation_execution_domain::native_reader;
   harness h(pull);
-  pull->before_stop_check = [&] {
+  std::atomic<int> publications{0};
+  std::exception_ptr producer_error, driver_error;
+  std::optional<sm::stop_reason> observed_reason;
+  bool observed_stop      = false;
+  pull->before_stop_check = [&](auto stop) {
     if (pull->calls == 2) {
       reading.wait();
-      if (which == mode::no_token_interrupt) pull->cancelled = true;
+      observed_stop   = stop.stop_requested();
+      observed_reason = stop.reason();
+      producer_error  = std::make_exception_ptr(duckdb::InterruptException());
+      std::rethrow_exception(producer_error);
     }
   };
   sirius::exec::static_thread_pool pool(2);
@@ -2737,8 +2743,21 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
   auto lane      = h.driver->make_preparation_source({});
   auto connector = std::make_shared<sm::split_connector>();
   sm::preparation_coordinator::source source;
-  source.execution   = lane.execution;
-  source.try_claim   = std::move(lane.try_claim);
+  source.execution = lane.execution;
+  source.try_claim = [&, claim = std::move(lane.try_claim)]() mutable {
+    auto claimed = claim();
+    if (auto* work = std::get_if<sm::preparation_job>(&claimed)) {
+      *work = sm::preparation_job{[&, work = std::move(*work)](auto stop) mutable {
+        try {
+          return work.run(stop);
+        } catch (...) {
+          driver_error = std::current_exception();
+          throw;
+        }
+      }};
+    }
+    return claimed;
+  };
   source.close       = std::move(lane.close);
   source.bind_wakeup = std::move(lane.bind_wakeup);
   source.coalescer   = std::move(lane.coalescer);
@@ -2747,7 +2766,6 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
     auto bytes = metadata->preparation_bytes();
     return sirius::test::preparation::make_publication(std::move(metadata), bytes);
   };
-  std::atomic<int> publications{0};
   coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
   coordinator.add_source(std::move(source));
   coordinator.arm();
@@ -2761,29 +2779,55 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
       std::lock_guard lock(reading.mutex);
       entered = reading.entered;
     }
-    if (entered || completion.has_error()) break;
+    if ((entered && publications.load() != 0) || completion.has_error()) break;
   }
-  // The producer is inside next(), before its own stop check: the stop is observed by the
-  // producer, not by the driver's bracketing checks.
-  if (which == mode::failure_induced)
+  auto const publications_before_stop = publications.load();
+  auto const error_before_stop        = completion.terminal_error();
+  // Release next() only after fixing the stop state it should observe.
+  if (expected_stop == sm::stop_reason::failure_induced)
     completion.report_error(std::make_exception_ptr(std::runtime_error("original failure")));
-  if (which == mode::normal_eos) coordinator.request_stop(sm::stop_reason::normal_eos);
-  if (which == mode::user_cancel) coordinator.request_stop(sm::stop_reason::user_cancel);
-  if (which == mode::failure_induced) coordinator.request_stop(sm::stop_reason::failure_induced);
+  if (expected_stop) coordinator.request_stop(*expected_stop);
+  auto const committed_error = completion.terminal_error();
   reading.release();
   coordinator.drain();
+
   REQUIRE(entered);
-  CHECK(publications == 1);
-  CHECK(completion.has_error() == (which != mode::normal_eos));
-  if (which == mode::user_cancel || which == mode::no_token_interrupt)
-    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()),
-                    duckdb::InterruptException);
-  if (which == mode::failure_induced)
-    CHECK_THROWS_WITH(std::rethrow_exception(completion.terminal_error()), "original failure");
+  CHECK_FALSE(error_before_stop);
+  CHECK(publications_before_stop == 1);
+  CHECK(publications == publications_before_stop);
+  CHECK(observed_stop == expected_stop.has_value());
+  CHECK(observed_reason == expected_stop);
+  CHECK(pull->calls == 2);
+  CHECK(pull->closes == 1);
   CHECK_FALSE(h.gate->active.load());
   CHECK(h.ledger->permits_in_flight() == 0);
   CHECK(h.ledger->tracked_units() == 0);
   CHECK(h.backing.seen->allocated_bytes == 0);
+
+  REQUIRE(producer_error);
+  REQUIRE(driver_error);
+  if (expected_stop) {
+    // The coordinator can already hold a terminal error for user or failure stop. Check
+    // what the driver actually emitted as well as the final coordinator outcome.
+    try {
+      std::rethrow_exception(driver_error);
+    } catch (std::system_error const& error) {
+      CHECK(error.code() == std::errc::operation_canceled);
+    }
+  } else {
+    CHECK(driver_error == producer_error);
+  }
+  auto const terminal = completion.terminal_error();
+  if (expected_stop == sm::stop_reason::normal_eos) {
+    CHECK_FALSE(terminal);
+  } else {
+    REQUIRE(terminal);
+    CHECK(terminal == (expected_stop ? committed_error : producer_error));
+    if (expected_stop == sm::stop_reason::failure_induced)
+      CHECK_THROWS_WITH(std::rethrow_exception(terminal), "original failure");
+    else
+      CHECK_THROWS_AS(std::rethrow_exception(terminal), duckdb::InterruptException);
+  }
 }
 
 TEST_CASE("Arrow children share preparation identities with retained slots",
