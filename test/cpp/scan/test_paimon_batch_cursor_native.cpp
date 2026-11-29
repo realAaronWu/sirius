@@ -883,14 +883,8 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
 }
 
 TEST_CASE("Paimon admitted pool can shrink an allocation in a saturated arena",
-          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner][paimon_pool_quarantine]")
+          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner]")
 {
-  auto const* scenario = quarantine_child();
-  if (!scenario) {
-    run_quarantine_child("outstanding");
-    run_quarantine_child("invalid free");
-    return;
-  }
   namespace sm = sirius::scan_manager;
   using sirius::op::scan::detail::paimon_admitted_pool;
   constexpr uint64_t bytes = 8192;
@@ -935,8 +929,14 @@ TEST_CASE("Paimon admitted pool can shrink an allocation in a saturated arena",
 }
 
 TEST_CASE("Paimon admitted pool preserves backing for an outstanding SDK block",
-          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner]")
+          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner][paimon_pool_quarantine]")
 {
+  auto const* scenario = quarantine_child();
+  if (!scenario) {
+    run_quarantine_child("outstanding");
+    run_quarantine_child("invalid free");
+    return;
+  }
   namespace sm = sirius::scan_manager;
   using sirius::op::scan::detail::paimon_admitted_pool;
   constexpr uint64_t bytes = 8192;
