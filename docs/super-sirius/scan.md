@@ -1060,6 +1060,11 @@ string or calls Read. If the path was replaced, measuring the opened handle may
 still buffer data internally. Schema and hint inputs, JSON decoding and retained
 planning state require their own admission.
 
+When planning refuses I/O after a stop request, it preserves an earlier required
+filesystem failure. Without such a failure, the observed stop determines the
+result even if the SDK also reports a pool refusal. With no observed stop, the
+selected SDK error is classified at the planning boundary.
+
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
 

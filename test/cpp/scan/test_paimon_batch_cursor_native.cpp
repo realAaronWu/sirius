@@ -1585,12 +1585,12 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
 {
   using sirius::op::scan::open_paimon_read;
   using sirius::op::scan::detail::paimon_admitted_pool;
-  namespace sm = sirius::scan_manager;
+  namespace sm        = sirius::scan_manager;
   auto const use_stop = GENERATE(false, true);
   auto const separate = GENERATE(false, true);
   CAPTURE(use_stop, separate);
   constexpr uint64_t planning_bytes = 64 << 10;
-  constexpr uint64_t read_bytes = 4 << 20;
+  constexpr uint64_t read_bytes     = 4 << 20;
   constexpr sm::unit_key planning_key{1, 0};
   sm::test::test_reservation_provider provider;
   provider.grant_bytes = planning_bytes + (separate ? read_bytes : 0);
@@ -1599,19 +1599,20 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
   REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
   auto planning_claim = ledger.try_acquire_unit(planning_key, provider.grant_bytes);
   REQUIRE(planning_claim);
-  auto owners = std::make_shared<native_fixture>();
+  auto owners    = std::make_shared<native_fixture>();
   auto allocator = ledger.allocator(planning_claim);
-  auto planner = paimon_admitted_pool::create(allocator.allocate_retained(planning_bytes), owners);
-  auto reader = separate ? paimon_admitted_pool::create(allocator.allocate_retained(read_bytes), owners)
-                         : planner;
+  auto planner  = paimon_admitted_pool::create(allocator.allocate_retained(planning_bytes), owners);
+  auto reader   = separate
+                    ? paimon_admitted_pool::create(allocator.allocate_retained(read_bytes), owners)
+                    : planner;
   auto metadata = fixture_metadata();
-  auto local = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  auto local    = paimon::FileSystemFactory::Get("local", metadata.path, {});
   REQUIRE(local.ok());
   auto filesystem = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
   std::stop_source stop;
   unsigned base_opens = 0, delta_opens = 0;
   uint64_t refusals_at_base_release = 0;
-  auto const is_manifest_list = [](std::string_view path) {
+  auto const is_manifest_list       = [](std::string_view path) {
     return path.find("/manifest/manifest-list-") != std::string_view::npos;
   };
   filesystem->before_open = [&](std::string const& path, bool) {
@@ -1631,10 +1632,10 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
   auto const quarantined = paimon_admitted_pool::quarantined_pools();
   try {
     (void)open_paimon_read(metadata,
-                          {0},
-                          {owners, reader, filesystem, separate ? planner : nullptr},
-                          1,
-                          sm::preparation_stop_token{stop.get_token()});
+                           {0},
+                           {owners, reader, filesystem, separate ? planner : nullptr},
+                           1,
+                           sm::preparation_stop_token{stop.get_token()});
     FAIL("planning unexpectedly opened a reader");
   } catch (std::system_error const& error) {
     CHECK(use_stop);
