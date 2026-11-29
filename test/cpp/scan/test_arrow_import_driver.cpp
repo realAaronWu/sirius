@@ -60,9 +60,12 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <new>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <system_error>
 #include <thread>
 
@@ -3638,7 +3641,8 @@ struct combined_native_environment {
   uint64_t reserved_baseline   = host->get_total_reserved_memory();
   uint64_t quarantine_baseline = combined_pool::quarantined_pools();
   sm::host_reservation_provider provider{*manager, manager};
-  sm::preparation_ledger ledger{provider};
+  std::unique_ptr<sm::preparation_ledger> ledger =
+    std::make_unique<sm::preparation_ledger>(provider);
   std::shared_ptr<native_fixture> modules = std::make_shared<native_fixture>();
   std::shared_ptr<combined_pool> read_pool, planning_pool;
   std::shared_ptr<counted_parquet_filesystem> filesystem;
@@ -3652,11 +3656,11 @@ struct combined_native_environment {
     auto const bytes = combined_arena_bytes;
     std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true},
                      sm::scan_envelope{{{{}, separate ? bytes : 0}}, {}, true}};
-    REQUIRE(ledger.admit(scans, {cucascade::memory::Tier::HOST, 0}).deferred);
+    REQUIRE(ledger->admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
     auto make_pool = [&](sm::unit_key key) {
-      auto permit = ledger.try_acquire_unit(key, bytes);
+      auto permit = ledger->try_acquire_unit(key, bytes);
       REQUIRE(permit);
-      return combined_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+      return combined_pool::create(ledger->allocator(permit).allocate_retained(bytes), modules);
     };
     read_pool = make_pool(read_key);
     if (separate) planning_pool = make_pool(planning_key);
@@ -3679,6 +3683,7 @@ struct combined_native_environment {
   void check_retired()
   {
     CHECK(filesystem->live_and_peak().first == 0);
+    CHECK(filesystem.use_count() == 1);
     CHECK(read_pool->CurrentUsage() == 0);
     CHECK(read_pool->invalid_free_requests() == 0);
     if (planning_pool) {
@@ -3689,13 +3694,13 @@ struct combined_native_environment {
     planning_pool.reset();
     modules.reset();
     CHECK(module_lifetime.expired());
-    CHECK(ledger.charged_bytes(read_key) == 0);
-    CHECK(ledger.charged_bytes(planning_key) == 0);
-    ledger.retire_unit(read_key);
-    ledger.retire_unit(planning_key);
-    CHECK(ledger.tracked_units() == 0);
-    CHECK(ledger.permits_in_flight() == 0);
-    ledger.close();
+    CHECK(ledger->charged_bytes(read_key) == 0);
+    CHECK(ledger->charged_bytes(planning_key) == 0);
+    ledger->retire_unit(read_key);
+    ledger->retire_unit(planning_key);
+    CHECK(ledger->tracked_units() == 0);
+    CHECK(ledger->permits_in_flight() == 0);
+    ledger.reset();
     CHECK(host->get_total_reserved_memory() == reserved_baseline);
     CHECK(combined_pool::quarantined_pools() == quarantine_baseline);
   }
@@ -3737,7 +3742,8 @@ TEST_CASE("Paimon real planning stop preserves a causal error at the worker boun
   auto const manifest_list           = metadata.path + "/manifest/manifest-list-";
   auto const latest_hint             = metadata.path + "/snapshot/LATEST";
   char const* const required_witness = "combined manifest-list read EIO";
-  unsigned list_opens = 0, list_reads = 0, hint_faults = 0, parquet_opens = 0;
+  unsigned list_opens = 0, list_reads = 0, list_streams_closed = 0;
+  unsigned hint_faults = 0, parquet_opens = 0;
   sirius::test::preparation::hold accepted;
   combined_native_environment env(metadata);
   env.filesystem->before_open = [&](std::string const& path, bool) {
@@ -3748,6 +3754,9 @@ TEST_CASE("Paimon real planning stop preserves a causal error at the worker boun
       return ::paimon::Status::IOError("combined swallowed LATEST EIO");
     }
     return ::paimon::Status::OK();
+  };
+  env.filesystem->on_stream_destroy = [&](std::string const& path) {
+    if (path.starts_with(manifest_list)) ++list_streams_closed;
   };
   env.filesystem->before_stream_read = [&](std::string const& path) {
     if (mode == hint_with_stop || !path.starts_with(manifest_list) || list_opens != 1)
@@ -3818,6 +3827,7 @@ TEST_CASE("Paimon real planning stop preserves a causal error at the worker boun
   } else {
     CHECK(list_reads == 1);
     CHECK(list_opens == (mode == required_eio ? 2 : 1));
+    CHECK(list_streams_closed == list_opens);
   }
   if (mode != hint_with_stop) CHECK(env.planning_pool->peak_live_allocations() > 0);
   check_native_ledger(h);
@@ -4111,7 +4121,7 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
   REQUIRE(gpu);
   REQUIRE(host);
   sm::host_reservation_provider backing(*manager);
-  auto const quantum     = backing.allocation_granularity({cm::Tier::HOST, 0});
+  auto const quantum     = backing.allocation_granularity(sm::memory_space_id{cm::Tier::HOST, 0});
   auto const arena_bytes = ((uint64_t{4} * 1024 * 1024 + quantum - 1) / quantum) * quantum;
   auto const baseline    = host->get_total_reserved_memory();
   auto const quarantine  = paimon_admitted_pool::quarantined_pools();
