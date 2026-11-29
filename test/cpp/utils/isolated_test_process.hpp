@@ -5,21 +5,19 @@
  */
 #pragma once
 #include <catch.hpp>
-#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utils/child_process_environment.hpp>
 
-#include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <cstdio>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 namespace sirius::test {
 using namespace std::chrono_literals;
@@ -30,16 +28,13 @@ struct child_result {
   std::string output;
 };
 
-inline child_result run_test_child(std::string const& test_name,
-                                   child_process_environment& environment)
+inline child_result run_isolated_test_process(std::string const& test_name,
+                                              child_process_environment& environment)
 {
-  namespace fs = std::filesystem;
-  static std::atomic<unsigned> next_id{0};
-  auto const output_path =
-    fs::temp_directory_path() / ("sirius_test_child_" + std::to_string(::getpid()) + "_" +
-                                 std::to_string(next_id.fetch_add(1)) + ".log");
-  auto const fd = ::open(output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
-  REQUIRE(fd >= 0);
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> log(std::tmpfile(), &std::fclose);
+  REQUIRE(log);
+  auto const fd = ::fileno(log.get());
+  REQUIRE(fd > STDERR_FILENO);
 
   std::vector<std::string> arguments{
     "sirius_unittest", test_name, "--reporter", "compact", "--warn", "NoTests"};
@@ -51,14 +46,14 @@ inline child_result run_test_child(std::string const& test_name,
 
   posix_spawn_file_actions_t actions;
   REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+  std::unique_ptr<posix_spawn_file_actions_t, decltype(&::posix_spawn_file_actions_destroy)>
+    close_actions(&actions, &::posix_spawn_file_actions_destroy);
   REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0);
   REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0);
   REQUIRE(::posix_spawn_file_actions_addclose(&actions, fd) == 0);
   pid_t pid{};
   auto const spawn_result =
     ::posix_spawn(&pid, "/proc/self/exe", &actions, nullptr, argv.data(), environment.data());
-  (void)::posix_spawn_file_actions_destroy(&actions);
-  (void)::close(fd);
   REQUIRE(spawn_result == 0);
 
   int status      = 0;
@@ -83,15 +78,17 @@ inline child_result run_test_child(std::string const& test_name,
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   }
 
-  std::ifstream input(output_path);
-  std::ostringstream output;
-  output << input.rdbuf();
-  std::error_code remove_error;
-  fs::remove(output_path, remove_error);
+  REQUIRE(std::fseek(log.get(), 0, SEEK_SET) == 0);
+  std::string output;
+  char buffer[4096];
+  while (auto const count = std::fread(buffer, 1, sizeof(buffer), log.get())) {
+    output.append(buffer, count);
+  }
+  REQUIRE(std::feof(log.get()));
   return {timed_out,
           !timed_out && !wait_error && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
           !timed_out && !wait_error && WIFSIGNALED(status) ? WTERMSIG(status) : -1,
-          output.str()};
+          std::move(output)};
 }
 
 inline void require_test_child(child_result const& result)

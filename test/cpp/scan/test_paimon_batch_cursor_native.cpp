@@ -244,7 +244,7 @@ void run_quarantine_child(std::string const& scenario)
   auto const name = Catch::getResultCapture().getCurrentTestName();
   sirius::test::child_process_environment environment(
     {{"SIRIUS_PAIMON_QUARANTINE_CHILD", scenario}});
-  sirius::test::require_test_child(sirius::test::run_test_child(name, environment));
+  sirius::test::require_test_child(sirius::test::run_isolated_test_process(name, environment));
 }
 
 void append_ids(ArrowSchema const& schema, ArrowArray const& array, std::vector<int64_t>& actual)
