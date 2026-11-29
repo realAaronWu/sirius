@@ -22,6 +22,8 @@
 #include "scan/paimon_native_test_fixture.hpp"
 #include "scan/paimon_test_filesystem.hpp"
 
+#include <cucascade/memory/memory_reservation_manager.hpp>
+#include <cucascade/memory/memory_space.hpp>
 #include <paimon/fs/file_system_factory.h>
 #include <paimon/reader/batch_reader.h>
 #include <paimon/status.h>
@@ -3605,6 +3607,343 @@ TEST_CASE("Paimon worker holds its next claim until detached data retires on ano
   CHECK(publications == 1);
   check_native_retirement(*script, 2, 2);
   check_native_ledger(h);
+}
+
+namespace {
+using combined_pool = sirius::op::scan::detail::paimon_admitted_pool;
+using sirius::test::paimon::counted_parquet_filesystem;
+using sirius::test::paimon::native_fixture;
+using sirius::transparent::late_failure_cause;
+
+constexpr uint64_t combined_arena_bytes = 4 << 20;
+
+auto combined_host_manager()
+{
+  namespace cm = cucascade::memory;
+  cm::host_memory_space_config config;
+  config.numa_id              = 0;
+  config.memory_capacity      = 4 * combined_arena_bytes;
+  config.block_size           = combined_arena_bytes;
+  config.pool_size            = 4;
+  config.initial_number_pools = 1;
+  return std::make_shared<cm::memory_reservation_manager>(
+    std::vector<cm::memory_space_config>{config});
+}
+
+struct combined_native_environment {
+  static constexpr sm::unit_key read_key{1, 0}, planning_key{1, 1};
+  std::shared_ptr<cucascade::memory::memory_reservation_manager> manager = combined_host_manager();
+  cucascade::memory::memory_space const* host =
+    manager->get_memory_space(cucascade::memory::Tier::HOST, 0);
+  uint64_t reserved_baseline   = host->get_total_reserved_memory();
+  uint64_t quarantine_baseline = combined_pool::quarantined_pools();
+  sm::host_reservation_provider provider{*manager, manager};
+  sm::preparation_ledger ledger{provider};
+  std::shared_ptr<native_fixture> modules = std::make_shared<native_fixture>();
+  std::shared_ptr<combined_pool> read_pool, planning_pool;
+  std::shared_ptr<counted_parquet_filesystem> filesystem;
+  std::weak_ptr<native_fixture> module_lifetime = modules;
+
+  explicit combined_native_environment(paimon_read_metadata const& metadata, bool separate = true)
+  {
+    auto local = ::paimon::FileSystemFactory::Get("local", metadata.path, {});
+    REQUIRE(local.ok());
+    filesystem       = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+    auto const bytes = combined_arena_bytes;
+    std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true},
+                     sm::scan_envelope{{{{}, separate ? bytes : 0}}, {}, true}};
+    REQUIRE(ledger.admit(scans, {cucascade::memory::Tier::HOST, 0}).deferred);
+    auto make_pool = [&](sm::unit_key key) {
+      auto permit = ledger.try_acquire_unit(key, bytes);
+      REQUIRE(permit);
+      return combined_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+    };
+    read_pool = make_pool(read_key);
+    if (separate) planning_pool = make_pool(planning_key);
+    REQUIRE(host->get_total_reserved_memory() == reserved_baseline + (separate ? 2 : 1) * bytes);
+  }
+
+  auto producer(paimon_read_metadata const& metadata, materialization_program const& program)
+  {
+    auto open = [metadata,
+                 modules    = modules,
+                 read       = read_pool,
+                 planning   = planning_pool,
+                 filesystem = filesystem](int64_t max_rows, sm::preparation_stop_token stop) {
+      return open_paimon_read(metadata, {0}, {modules, read, filesystem, planning}, max_rows, stop);
+    };
+    return std::make_shared<paimon_arrow_producer>(
+      program, arrow_copy_limits{1, 8192, 8192}, std::move(open));
+  }
+
+  void check_retired()
+  {
+    CHECK(filesystem->live_and_peak().first == 0);
+    CHECK(read_pool->CurrentUsage() == 0);
+    CHECK(read_pool->invalid_free_requests() == 0);
+    if (planning_pool) {
+      CHECK(planning_pool->CurrentUsage() == 0);
+      CHECK(planning_pool->invalid_free_requests() == 0);
+    }
+    read_pool.reset();
+    planning_pool.reset();
+    modules.reset();
+    CHECK(module_lifetime.expired());
+    CHECK(ledger.charged_bytes(read_key) == 0);
+    CHECK(ledger.charged_bytes(planning_key) == 0);
+    ledger.retire_unit(read_key);
+    ledger.retire_unit(planning_key);
+    CHECK(ledger.tracked_units() == 0);
+    CHECK(ledger.permits_in_flight() == 0);
+    ledger.close();
+    CHECK(host->get_total_reserved_memory() == reserved_baseline);
+    CHECK(combined_pool::quarantined_pools() == quarantine_baseline);
+  }
+};
+
+auto combined_int64_program()
+{
+  materialization_program program{701, 4, {cudf::data_type{cudf::type_id::INT64}}, 0, false};
+  program.input_types = program.output_types;
+  return program;
+}
+
+class held_combined_allocation {
+ public:
+  held_combined_allocation(combined_pool& pool, uint64_t size)
+    : pool_(pool), size_(size), data_(pool.Malloc(size))
+  {
+  }
+  ~held_combined_allocation() { pool_.Free(data_, size_); }
+
+ private:
+  combined_pool& pool_;
+  uint64_t size_;
+  void* data_;
+};
+}  // namespace
+
+TEST_CASE("Paimon real planning stop preserves a causal error at the worker boundary",
+          "[paimon_combined_worker]")
+{
+  enum scenario { normal_eos, user_cancel, hint_with_stop, required_eio, required_with_stop };
+  auto const mode =
+    GENERATE(normal_eos, user_cancel, hint_with_stop, required_eio, required_with_stop);
+  CAPTURE(mode);
+  auto metadata = sirius::test::paimon::fixture_metadata();
+  // Snapshot 1 exercises the SDK's LATEST fallback. Snapshot 2 starts with a
+  // manifest-list read whose injected error requires a subsequent fallback open.
+  if (mode != hint_with_stop) metadata.snapshot_id = 2;
+  auto const manifest_list           = metadata.path + "/manifest/manifest-list-";
+  auto const latest_hint             = metadata.path + "/snapshot/LATEST";
+  char const* const required_witness = "combined manifest-list read EIO";
+  unsigned list_opens = 0, list_reads = 0, hint_faults = 0, parquet_opens = 0;
+  sirius::test::preparation::hold accepted;
+  combined_native_environment env(metadata);
+  env.filesystem->before_open = [&](std::string const& path, bool) {
+    if (path.starts_with(manifest_list)) ++list_opens;
+    if (path.ends_with(".parquet")) ++parquet_opens;
+    if (mode == hint_with_stop && path == latest_hint) {
+      if (++hint_faults == 3) accepted.wait();
+      return ::paimon::Status::IOError("combined swallowed LATEST EIO");
+    }
+    return ::paimon::Status::OK();
+  };
+  env.filesystem->before_stream_read = [&](std::string const& path) {
+    if (mode == hint_with_stop || !path.starts_with(manifest_list) || list_opens != 1)
+      return ::paimon::Status::OK();
+    if (++list_reads == 1 && mode != required_eio) accepted.wait();
+    // The wrapper admitted this Read before stop and records its result before
+    // the SDK can attempt another operation that is refused by the stop token.
+    if (mode == required_eio || mode == required_with_stop)
+      return ::paimon::Status::IOError(required_witness);
+    return ::paimon::Status::OK();
+  };
+
+  auto program = combined_int64_program();
+  harness h(env.producer(metadata, program), program, false);
+  unsigned publications = 0;
+  native_worker_run run;
+  struct release_hold {
+    sirius::test::preparation::hold& hold;
+    ~release_hold() { hold.release(); }
+  } release_on_failure{accepted};
+  run.coordinator.add_source(run.source(*h.driver));
+  run.coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
+  run.start();
+  if (mode != required_eio) {
+    REQUIRE(run.until([&] {
+      std::lock_guard lock(accepted.mutex);
+      return accepted.entered;
+    }));
+    run.coordinator.request_stop(mode == user_cancel ? sm::stop_reason::user_cancel
+                                                     : sm::stop_reason::normal_eos);
+    CHECK_FALSE(run.quiescent());
+    accepted.release();
+  }
+  REQUIRE(run.until([&] { return run.quiescent(); }));
+  run.coordinator.drain();
+
+  auto error = run.completion.terminal_error();
+  if (mode == user_cancel) {
+    REQUIRE(error);
+    CHECK_THROWS_AS(std::rethrow_exception(error), duckdb::InterruptException);
+    try {
+      std::rethrow_exception(error);
+    } catch (std::exception const& failure) {
+      CHECK(duckdb::ErrorData(failure).Type() == duckdb::ExceptionType::INTERRUPT);
+    }
+  } else if (mode == required_eio || mode == required_with_stop) {
+    REQUIRE(error);
+    try {
+      std::rethrow_exception(error);
+    } catch (sm::preparation_resource_error const& failure) {
+      FAIL_CHECK(failure.what());
+    } catch (std::runtime_error const& failure) {
+      CHECK(std::string_view(failure.what()).find(required_witness) != std::string_view::npos);
+      CHECK(duckdb::ErrorData(failure).Type() != duckdb::ExceptionType::INTERRUPT);
+    }
+    CHECK(run.completion.failure().detail.find(required_witness) != std::string::npos);
+  } else {
+    CHECK_FALSE(error);
+  }
+  CHECK(run.completion.failure().cause == late_failure_cause::other);
+  CHECK(run.completion.failure().reason.empty());
+  CHECK(publications == 0);
+  CHECK(parquet_opens == 0);
+  CHECK(run.connector->is_closed());
+  if (mode == hint_with_stop) {
+    CHECK(hint_faults == 3);
+    CHECK(list_opens == 0);
+  } else {
+    CHECK(list_reads == 1);
+    CHECK(list_opens == (mode == required_eio ? 2 : 1));
+  }
+  if (mode != hint_with_stop) CHECK(env.planning_pool->peak_live_allocations() > 0);
+  check_native_ledger(h);
+  env.check_retired();
+}
+
+TEST_CASE("Paimon real arena refusal fails after one GPU handoff and a fresh worker reopens",
+          "[paimon_native_gpu]")
+{
+  auto const separate = GENERATE(false, true);
+  CAPTURE(separate);
+  auto metadata    = sirius::test::paimon::fixture_metadata();
+  auto const table = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data" /
+                     "paimon_planning/append_many_manifests";
+  metadata.path        = table.string();
+  metadata.snapshot_id = 4;
+  // The fixture contains one row per file. Disable split packing for the
+  // stock baseline and the admitted worker so their first batch is comparable.
+  metadata.options["source.split.target-size"] = "1B";
+  std::ifstream schema(table / "schema/schema-0");
+  REQUIRE(schema.good());
+  std::ostringstream contents;
+  contents << schema.rdbuf();
+  metadata.schema_json = contents.str();
+  auto const program   = combined_int64_program();
+
+  std::vector<int64_t> stock_values;
+  {
+    auto modules = std::make_shared<native_fixture>();
+    auto stock   = open_paimon_read(metadata, {0}, {modules, modules->pool, {}}, 1, {});
+    REQUIRE(stock);
+    while (stock->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+      REQUIRE(array.length == 1);
+      for (int64_t i = 0; i < schema.n_children; ++i) {
+        if (std::string_view(schema.children[i]->name) != "id") continue;
+        auto const& id = *array.children[i];
+        REQUIRE(id.offset == 0);
+        REQUIRE(id.null_count == 0);
+        stock_values.push_back(static_cast<int64_t const*>(id.buffers[1])[0]);
+        return;
+      }
+      FAIL("stock fixture did not project id");
+    })) {}
+  }
+  auto sorted_stock = stock_values;
+  std::sort(sorted_stock.begin(), sorted_stock.end());
+  REQUIRE(sorted_stock == std::vector<int64_t>{1, 2, 3, 4});
+
+  auto gpu        = sirius::test::operator_utils::initialize_memory_manager();
+  auto* gpu_space = gpu->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(gpu_space);
+  rmm::cuda_stream stream;
+  auto read_gpu = [&](harness& h, scan_info const& input) {
+    auto result = h.driver->materialize_metadata_to_table(input, *gpu_space, stream);
+    REQUIRE(result.table.num_rows() == 1);
+    int64_t value = 0;
+    REQUIRE(cudaMemcpyAsync(&value,
+                            result.table.view().column(0).template data<int64_t>(),
+                            sizeof(value),
+                            cudaMemcpyDeviceToHost,
+                            stream.value()) == cudaSuccess);
+    stream.synchronize();
+    return value;
+  };
+
+  {
+    combined_native_environment env(metadata, separate);
+    std::vector<std::unique_ptr<held_combined_allocation>> pressure;
+    uint64_t pressure_refusals = 0;
+    std::vector<int64_t> published;
+    harness h(env.producer(metadata, program), program, false);
+    native_worker_run run;
+    run.coordinator.add_source(run.source(*h.driver));
+    run.coordinator.after_publication_for_testing([&](auto, auto const& input, auto) {
+      published.push_back(read_gpu(h, *input));
+      if (published.size() != 1) return;
+      // The detached input still holds the producer gate. Exhaust native space
+      // after GPU readback and before the next SDK call can be admitted.
+      for (auto size = combined_arena_bytes; size; size /= 2) {
+        try {
+          for (;;)
+            pressure.emplace_back(std::make_unique<held_combined_allocation>(*env.read_pool, size));
+        } catch (std::bad_alloc const&) {
+        }
+      }
+      pressure_refusals = env.read_pool->capacity_refusals();
+    });
+    run.start();
+    REQUIRE(run.until([&] { return run.quiescent(); }));
+    run.coordinator.drain();
+
+    CHECK(published == std::vector<int64_t>{stock_values.front()});
+    REQUIRE_FALSE(pressure.empty());
+    CHECK(env.read_pool->capacity_refusals() > pressure_refusals);
+    auto error = run.completion.terminal_error();
+    REQUIRE(error);
+    try {
+      std::rethrow_exception(error);
+    } catch (sm::preparation_resource_error const& failure) {
+      CHECK(failure.bound_exceeded);
+      CHECK(duckdb::ErrorData(failure).Type() != duckdb::ExceptionType::INTERRUPT);
+    }
+    CHECK(run.completion.failure().cause == late_failure_cause::resource);
+    CHECK(run.completion.failure().reason.empty());
+    CHECK(run.connector->is_closed());
+    CHECK(env.filesystem->live_and_peak().second > 0);
+    pressure.clear();
+    check_native_ledger(h);
+    env.check_retired();
+  }
+
+  combined_native_environment env(metadata, separate);
+  harness h(env.producer(metadata, program), program, false);
+  std::vector<int64_t> reopened;
+  native_worker_run run;
+  run.coordinator.add_source(run.source(*h.driver));
+  run.coordinator.after_publication_for_testing(
+    [&](auto, auto const& input, auto) { reopened.push_back(read_gpu(h, *input)); });
+  run.start();
+  REQUIRE(run.until([&] { return run.quiescent(); }));
+  run.coordinator.drain();
+  CHECK_FALSE(run.completion.has_error());
+  CHECK(reopened == stock_values);
+  CHECK(run.connector->is_closed());
+  check_native_ledger(h);
+  env.check_retired();
 }
 
 TEST_CASE("Paimon native lane detaches roots before GPU import and cancellation drain",
