@@ -48,7 +48,7 @@ GROUPS = {
             "Paimon worker holds its next claim until detached data retires on another lane",
             "Paimon native lane detaches roots before GPU import and cancellation drain",
             "Paimon admitted multi-file scan preserves backpressure through GPU retirement",
-            "Paimon real arena refusal fails after one GPU handoff and a fresh worker reopens",
+            "Paimon Parquet I/O failure after one GPU handoff drains and allows reopen",
         },
     ),
     "arrow": (

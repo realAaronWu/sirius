@@ -3713,19 +3713,6 @@ auto combined_int64_program()
   return program;
 }
 
-class held_combined_allocation {
- public:
-  held_combined_allocation(combined_pool& pool, uint64_t size)
-    : pool_(pool), size_(size), data_(pool.Malloc(size))
-  {
-  }
-  ~held_combined_allocation() { pool_.Free(data_, size_); }
-
- private:
-  combined_pool& pool_;
-  uint64_t size_;
-  void* data_;
-};
 }  // namespace
 
 TEST_CASE("Paimon real planning stop preserves a causal error at the worker boundary",
@@ -3772,12 +3759,28 @@ TEST_CASE("Paimon real planning stop preserves a causal error at the worker boun
   auto program = combined_int64_program();
   harness h(env.producer(metadata, program), program, false);
   unsigned publications = 0;
+  std::exception_ptr worker_error;
   native_worker_run run;
   struct release_hold {
     sirius::test::preparation::hold& hold;
     ~release_hold() { hold.release(); }
   } release_on_failure{accepted};
-  run.coordinator.add_source(run.source(*h.driver));
+  auto source      = run.source(*h.driver);
+  source.try_claim = [&, claim = std::move(source.try_claim)]() mutable {
+    auto result = claim();
+    if (auto* job = std::get_if<sm::preparation_job>(&result)) {
+      *job = sm::preparation_job{[&, work = std::move(*job)](auto stop) mutable {
+        try {
+          return work.run(stop);
+        } catch (...) {
+          worker_error = std::current_exception();
+          throw;
+        }
+      }};
+    }
+    return result;
+  };
+  run.coordinator.add_source(std::move(source));
   run.coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
   run.start();
   if (mode != required_eio) {
@@ -3792,6 +3795,17 @@ TEST_CASE("Paimon real planning stop preserves a causal error at the worker boun
   }
   REQUIRE(run.until([&] { return run.quiescent(); }));
   run.coordinator.drain();
+
+  REQUIRE(worker_error);
+  if (mode == required_eio || mode == required_with_stop) {
+    CHECK(run.completion.terminal_error() == worker_error);
+  } else {
+    try {
+      std::rethrow_exception(worker_error);
+    } catch (std::system_error const& failure) {
+      CHECK(failure.code() == std::errc::operation_canceled);
+    }
+  }
 
   auto error = run.completion.terminal_error();
   if (mode == user_cancel) {
@@ -3834,7 +3848,7 @@ TEST_CASE("Paimon real planning stop preserves a causal error at the worker boun
   env.check_retired();
 }
 
-TEST_CASE("Paimon real arena refusal fails after one GPU handoff and a fresh worker reopens",
+TEST_CASE("Paimon Parquet I/O failure after one GPU handoff drains and allows reopen",
           "[paimon_native_gpu]")
 {
   auto const separate = GENERATE(false, true);
@@ -3895,46 +3909,48 @@ TEST_CASE("Paimon real arena refusal fails after one GPU handoff and a fresh wor
 
   {
     combined_native_environment env(metadata, separate);
-    std::vector<std::unique_ptr<held_combined_allocation>> pressure;
-    uint64_t pressure_refusals = 0;
+    constexpr std::string_view eio = "combined second Parquet open EIO";
+    std::atomic<bool> first_gpu_batch{false};
+    std::atomic<unsigned> parquet_opens{0}, io_failures{0};
+    env.filesystem->before_open = [&](std::string const& path, bool) {
+      if (!path.ends_with(".parquet")) return ::paimon::Status::OK();
+      ++parquet_opens;
+      if (!first_gpu_batch.load()) return ::paimon::Status::OK();
+      ++io_failures;
+      return ::paimon::Status::IOError(std::string(eio));
+    };
+    auto const refusals = env.read_pool->capacity_refusals();
     std::vector<int64_t> published;
     harness h(env.producer(metadata, program), program, false);
     native_worker_run run;
     run.coordinator.add_source(run.source(*h.driver));
     run.coordinator.after_publication_for_testing([&](auto, auto const& input, auto) {
       published.push_back(read_gpu(h, *input));
-      if (published.size() != 1) return;
-      // The detached input still holds the producer gate. Exhaust native space
-      // after GPU readback and before the next SDK call can be admitted.
-      for (auto size = combined_arena_bytes; size; size /= 2) {
-        try {
-          for (;;)
-            pressure.emplace_back(std::make_unique<held_combined_allocation>(*env.read_pool, size));
-        } catch (std::bad_alloc const&) {
-        }
-      }
-      pressure_refusals = env.read_pool->capacity_refusals();
+      first_gpu_batch = true;
     });
     run.start();
     REQUIRE(run.until([&] { return run.quiescent(); }));
     run.coordinator.drain();
 
     CHECK(published == std::vector<int64_t>{stock_values.front()});
-    REQUIRE_FALSE(pressure.empty());
-    CHECK(env.read_pool->capacity_refusals() > pressure_refusals);
+    REQUIRE(io_failures == 1);
+    CHECK(parquet_opens == 2);
+    CHECK(env.read_pool->capacity_refusals() == refusals);
     auto error = run.completion.terminal_error();
     REQUIRE(error);
     try {
       std::rethrow_exception(error);
     } catch (sm::preparation_resource_error const& failure) {
-      CHECK(failure.bound_exceeded);
+      FAIL_CHECK(failure.what());
+    } catch (std::runtime_error const& failure) {
+      CHECK(std::string_view(failure.what()).find(eio) != std::string_view::npos);
       CHECK(duckdb::ErrorData(failure).Type() != duckdb::ExceptionType::INTERRUPT);
     }
-    CHECK(run.completion.failure().cause == late_failure_cause::resource);
+    CHECK(run.completion.failure().cause == late_failure_cause::other);
+    CHECK(run.completion.failure().detail.find(eio) != std::string::npos);
     CHECK(run.completion.failure().reason.empty());
     CHECK(run.connector->is_closed());
     CHECK(env.filesystem->live_and_peak().second > 0);
-    pressure.clear();
     check_native_ledger(h);
     env.check_retired();
   }
@@ -4115,12 +4131,13 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
       return open_paimon_read(
         metadata, {0}, std::exchange(*environment, {}), max_rows, stop, {cap});
     });
-  auto manager = sirius::test::operator_utils::initialize_memory_manager();
-  auto* gpu    = manager->get_memory_space(cm::Tier::GPU, 0);
-  auto* host   = manager->get_memory_space(cm::Tier::HOST, 0);
+  std::shared_ptr<sirius::memory::sirius_memory_reservation_manager> manager =
+    sirius::test::operator_utils::initialize_memory_manager();
+  auto* gpu  = manager->get_memory_space(cm::Tier::GPU, 0);
+  auto* host = manager->get_memory_space(cm::Tier::HOST, 0);
   REQUIRE(gpu);
   REQUIRE(host);
-  sm::host_reservation_provider backing(*manager);
+  sm::host_reservation_provider backing(*manager, manager);
   auto const quantum     = backing.allocation_granularity(sm::memory_space_id{cm::Tier::HOST, 0});
   auto const arena_bytes = ((uint64_t{4} * 1024 * 1024 + quantum - 1) / quantum) * quantum;
   auto const baseline    = host->get_total_reserved_memory();
@@ -4154,9 +4171,9 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
     auto first_input = first_publication.get_future();
     std::atomic<unsigned> published{0};
     std::atomic<size_t> pending{0};
-    std::vector<int64_t> actual;
-    rmm::cuda_stream stream;
-    auto materialize = [&](owned_arrow_scan_info const& input) {
+    std::vector<int64_t> later_values;
+    rmm::cuda_stream callback_stream, consumer_stream;
+    auto materialize = [&](owned_arrow_scan_info const& input, rmm::cuda_stream& stream) {
       auto result = h.driver->materialize_metadata_to_table(input, *gpu, stream);
       auto table  = result.table.view();
       REQUIRE(table.num_columns() == 1);
@@ -4170,7 +4187,7 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
                               cudaMemcpyDeviceToHost,
                               stream.value()) == cudaSuccess);
       stream.synchronize();
-      actual.push_back(value);
+      return value;
     };
     native_worker_run run;
     auto source      = run.source(*h.driver);
@@ -4185,7 +4202,7 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
       if (++published == 1)
         first_publication.set_value(input.coalesced_copy());
       else
-        materialize(input);
+        later_values.push_back(materialize(input, callback_stream));
     });
     run.start();
     REQUIRE(run.until([&] { return first_input.wait_for(0ms) == std::future_status::ready; }));
@@ -4193,22 +4210,27 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
     CHECK(parquet_opens == 1);
     CHECK(h.ledger->charged_bytes(arenas) == 2 * arena_bytes);
     CHECK(h.ledger->permits_in_flight() == 1);
-    REQUIRE_FALSE(plan_owner.expired());
-    REQUIRE_FALSE(read_owner.expired());
-    CHECK(plan_owner.lock()->MaxMemoryUsage() > 0);
-    CHECK(read_owner.lock()->MaxMemoryUsage() > 0);
+    {
+      auto plan_pool = plan_owner.lock();
+      auto read_pool = read_owner.lock();
+      REQUIRE(plan_pool);
+      REQUIRE(read_pool);
+      CHECK(plan_pool->MaxMemoryUsage() > 0);
+      CHECK(read_pool->MaxMemoryUsage() > 0);
+    }
     auto pending_before = pending.load();
     run.coordinator.wake_for_testing();
     REQUIRE(run.until([&] { return pending > pending_before; }));
     CHECK(published == 1);
     CHECK(parquet_opens == 1);
+    int64_t first_value{};
     if (recycle) {
       run.coordinator.request_stop(sm::stop_reason::normal_eos);
       REQUIRE(run.until([&] { return run.quiescent(); }));
-      CHECK(h.ledger->charged_bytes(arenas) == 0);
-      CHECK(plan_owner.expired());
-      CHECK(read_owner.expired());
-      CHECK(filesystem->live_and_peak().first == 0);
+      REQUIRE(h.ledger->charged_bytes(arenas) == 0);
+      REQUIRE(plan_owner.expired());
+      REQUIRE(read_owner.expired());
+      REQUIRE(filesystem->live_and_peak().first == 0);
       auto replacement_claim = h.ledger->acquire_permit(arenas);
       REQUIRE(replacement_claim);
       auto reuse  = h.ledger->allocator(replacement_claim);
@@ -4217,19 +4239,20 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
       REQUIRE((first.data() == former_read_block || second.data() == former_read_block));
       std::memset(first.data(), 0xAB, first.size());
       std::memset(second.data(), 0xAB, second.size());
-      materialize(*held);
-      CHECK(actual == std::vector<int64_t>{reference.front()});
+      first_value = materialize(*held, consumer_stream);
+      CHECK(first_value == reference.front());
     } else {
-      materialize(*held);
+      first_value = materialize(*held, consumer_stream);
     }
     held.reset();
     REQUIRE(run.until([&] { return run.quiescent(); }));
     run.coordinator.drain();
     CHECK_FALSE(run.completion.has_error());
     if (!recycle) {
-      std::sort(actual.begin(), actual.end());
+      later_values.push_back(first_value);
+      std::sort(later_values.begin(), later_values.end());
       std::sort(reference.begin(), reference.end());
-      CHECK(actual == reference);
+      CHECK(later_values == reference);
       CHECK(published == 4);
       CHECK(parquet_opens == 4);
     }
