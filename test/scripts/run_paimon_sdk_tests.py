@@ -32,26 +32,31 @@ GROUPS = {
     ),
     "worker": (
         "[paimon_kind_profile],[paimon_worker_open_stop],[paimon_cancel_origin],"
-        "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain]",
-        9,
+        "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain],"
+        "[paimon_combined_worker]",
+        10,
         {
             "Paimon independent cancellations survive a coordinator normal stop",
             "Paimon honors an already stopped token on first producer entry",
+            "Paimon real planning stop preserves a causal error at the worker boundary",
         },
     ),
     "gpu": (
         "[paimon_worker_handoff],[paimon_native_gpu]",
-        3,
+        4,
         {
             "Paimon worker holds its next claim until detached data retires on another lane",
             "Paimon native lane detaches roots before GPU import and cancellation drain",
             "Paimon admitted multi-file scan preserves backpressure through GPU retirement",
+            "Paimon real arena refusal fails after one GPU handoff and a fresh worker reopens",
         },
     ),
     "arrow": (
         "[arrow_driver]~[paimon_native_gpu]",
         44,
-        {"Arrow legacy pull interrupts after an observed stop follow coordinator intent"},
+        {
+            "Arrow legacy pull interrupts after an observed stop follow coordinator intent"
+        },
     ),
 }
 
