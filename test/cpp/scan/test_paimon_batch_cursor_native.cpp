@@ -2026,7 +2026,7 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
 {
   using sirius::op::scan::open_paimon_read;
   using sirius::op::scan::detail::paimon_admitted_pool;
-  namespace sm        = sirius::scan_manager;
+  namespace sm = sirius::scan_manager;
   enum scenario { refusal_only, refusal_then_stop, stop_without_refusal };
   auto const route    = GENERATE(refusal_only, refusal_then_stop, stop_without_refusal);
   auto const separate = GENERATE(false, true);
