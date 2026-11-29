@@ -22,6 +22,7 @@
 #include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/preparation_test_support.hpp"
 #include "utils/isolated_test_process.hpp"
+#include "utils/scoped_temp_directory.hpp"
 
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -237,13 +238,24 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
 
 // Each destructive scenario starts a new process so the process-lifetime guard is
 // independent of Catch2 ordering and sections in the ordinary test process.
-char const* quarantine_child() { return std::getenv("SIRIUS_PAIMON_QUARANTINE_CHILD"); }
+char const* quarantine_child()
+{
+  auto const* scenario = std::getenv("SIRIUS_PAIMON_QUARANTINE_CHILD");
+  if (!scenario) return nullptr;
+  auto const* name = std::getenv("SIRIUS_PAIMON_QUARANTINE_TEST");
+  REQUIRE(name);
+  REQUIRE(Catch::getResultCapture().getCurrentTestName() == name);
+  return scenario;
+}
 
 void run_quarantine_child(std::string const& scenario)
 {
   auto const name = Catch::getResultCapture().getCurrentTestName();
-  sirius::test::child_process_environment environment(
-    {{"SIRIUS_PAIMON_QUARANTINE_CHILD", scenario}});
+  sirius::test::scoped_temp_directory logs;
+  sirius::test::child_process_environment environment({{"SIRIUS_PAIMON_QUARANTINE_CHILD", scenario},
+                                                       {"SIRIUS_PAIMON_QUARANTINE_TEST", name},
+                                                       {"SIRIUS_TEST_LOG_DIR", logs.directory}},
+                                                      {"SIRIUS_TEST_S3_AUTO"});
   sirius::test::require_isolated_test_process(
     sirius::test::run_isolated_test_process(name, environment));
 }
