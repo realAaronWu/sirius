@@ -27,17 +27,26 @@ class FileSystem;
 class MemoryPool;
 }  // namespace paimon
 namespace sirius::op::scan {
+struct paimon_native_environment {
+  // Destroy SDK-backed objects before releasing the module pin, including on early failure.
+  std::shared_ptr<void> modules;
+  std::shared_ptr<paimon::MemoryPool> pool;
+  std::shared_ptr<paimon::FileSystem> filesystem;
+  // Optional separate ScanContext pool. If absent, both phases use pool.
+  std::shared_ptr<paimon::MemoryPool> planning_pool{};
+};
+
 // Run on the serialized native lane, after provider authentication and resource admission.
-// pool bounds only allocations routed through it; this function establishes no all-native quota.
+// Each pool bounds only allocations routed through it. Use independently admitted pools to
+// account for planning and read allocations separately while the plan remains live.
+// An admitted pool is exclusive to this serialized worker's native calls while in use.
+// Each admitted pool must hold the same SDK module owner as this environment.
 // An explicit filesystem is shared by planning and reading. No Sirius Parquet cache
 // identity or background prefetch is shared. Native owners outlive reader/root cleanup.
 // Null means validated empty-at-bind or a genuinely empty retained plan, never an SDK error.
-std::unique_ptr<paimon_batch_cursor> open_paimon_read(
-  paimon_read_metadata const&,
-  std::vector<int32_t> const& stable_field_ids,
-  std::shared_ptr<paimon::MemoryPool>,
-  std::shared_ptr<void> native_modules,
-  int64_t max_batch_rows,
-  scan_manager::preparation_stop_token,
-  std::shared_ptr<paimon::FileSystem> filesystem = {});
+std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const&,
+                                                      std::vector<int32_t> const& stable_field_ids,
+                                                      paimon_native_environment,
+                                                      int64_t max_batch_rows,
+                                                      scan_manager::preparation_stop_token);
 }  // namespace sirius::op::scan

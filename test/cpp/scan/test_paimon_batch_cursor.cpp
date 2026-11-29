@@ -15,8 +15,10 @@
  */
 
 #include "catch.hpp"
+#include "op/scan/paimon/admitted_arena.hpp"
 #include "op/scan/paimon/paimon_batch_cursor.hpp"
 #include "scan_manager/preparation_ledger.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/common/arrow/arrow.hpp>
 #include <paimon/reader/batch_reader.h>
@@ -164,9 +166,11 @@ TEST_CASE("Paimon cursor preserves SDK resource and cancellation status", "[paim
       CHECK(code != paimon::StatusCode::Cancelled);
       CHECK(failure.bound_exceeded == (code == paimon::StatusCode::CapacityError));
       CHECK(std::string_view(failure.what()).find("selected status") != std::string_view::npos);
-    } catch (std::system_error const& failure) {
+    } catch (sirius::transparent::classified_execution_error const& failure) {
       CHECK(code == paimon::StatusCode::Cancelled);
-      CHECK(failure.code() == std::errc::operation_canceled);
+      CHECK(failure.cause == sirius::transparent::late_failure_cause::other);
+      CHECK(failure.reason == "paimon_sdk_cancelled");
+      CHECK(std::string_view(failure.what()).find("selected status") != std::string_view::npos);
     }
   }
   CHECK(state->reads == 1);
@@ -297,4 +301,84 @@ TEST_CASE("Paimon cursor stop during detach releases roots and latches failure",
   REQUIRE_THROWS_AS(cursor.consume({}, 2, detach), std::system_error);
   REQUIRE(state->reads == 1);
   cursor.close();
+}
+
+TEST_CASE("Paimon cursor classifies each SDK allocation failure from that call alone",
+          "[paimon_cursor][paimon_pool_classification]")
+{
+  using detail::admitted_arena_error;
+  using detail::paimon_pool_failures;
+  using sirius::scan_manager::preparation_resource_error;
+  using sirius::transparent::classified_execution_error;
+  using sirius::transparent::late_failure_cause;
+  using reason = admitted_arena_error::reason;
+
+  enum class representation { owned_exception, system_exception, typed_oom, wrapped, invalid };
+  auto const report   = GENERATE(representation::owned_exception,
+                               representation::system_exception,
+                               representation::typed_oom,
+                               representation::wrapped,
+                               representation::invalid);
+  auto const selected = GENERATE(reason::capacity, reason::protocol);
+  auto const matching = GENERATE(false, true);
+  CAPTURE(report, selected, matching);
+  auto state    = std::make_shared<observation>();
+  auto counters = std::make_shared<paimon_pool_failures>(paimon_pool_failures{7, 5, 4});
+  // A sibling failure changes its own count. Historical counts and these
+  // unrelated changes must not prove the selected refusal.
+  state->on_read = [&] {
+    if (selected == reason::protocol || matching) ++counters->capacity;
+    if (selected == reason::capacity || matching) ++counters->invalid_reallocations;
+    if (report == representation::owned_exception) throw admitted_arena_error(selected);
+    if (report == representation::system_exception) throw std::bad_alloc();
+  };
+  auto const marker = admitted_arena_error::diagnostic(selected);
+  if (report == representation::wrapped)
+    state->read_status = paimon::Status::Invalid("returned allocation diagnostic ", marker);
+  else if (report == representation::invalid)
+    state->read_status = paimon::Status::Invalid("unrelated ", marker, " reader diagnostic");
+  else
+    state->read_status = paimon::Status::OutOfMemory("returned allocation diagnostic");
+  bool const proven =
+    matching && (report == representation::owned_exception || report == representation::wrapped);
+  bool const unproven_invalid =
+    report == representation::invalid || (report == representation::wrapped && !matching);
+  paimon_batch_cursor cursor(std::make_unique<reader>(state),
+                             counters,
+                             {counters.get(), [](void const* data) {
+                                return *static_cast<paimon_pool_failures const*>(data);
+                              }});
+  std::exception_ptr first;
+  try {
+    cursor.consume({}, 2, [](ArrowSchema const&, ArrowArray const&) { FAIL("unexpected batch"); });
+    FAIL("expected allocation failure");
+  } catch (preparation_resource_error const& error) {
+    CHECK_FALSE(unproven_invalid);
+    CHECK_FALSE((proven && selected == reason::protocol));
+    CHECK(error.bound_exceeded == (proven && selected == reason::capacity));
+    CHECK(bool(error.original) == (report == representation::owned_exception ||
+                                   report == representation::system_exception));
+    first = std::current_exception();
+  } catch (classified_execution_error const& error) {
+    REQUIRE(proven);
+    CHECK(selected == reason::protocol);
+    CHECK(error.cause == late_failure_cause::other);
+    CHECK(error.reason == "paimon_pool_protocol");
+    first = std::current_exception();
+  } catch (std::runtime_error const& error) {
+    REQUIRE(unproven_invalid);
+    CHECK(std::string_view(error.what()).find("diagnostic") != std::string_view::npos);
+    first = std::current_exception();
+  }
+  REQUIRE(first);
+  try {
+    cursor.consume({}, 2, [](ArrowSchema const&, ArrowArray const&) { FAIL("unexpected batch"); });
+    FAIL("expected latched error");
+  } catch (std::runtime_error const&) {
+    CHECK(std::current_exception() == first);
+  }
+  CHECK(state->reads == 1);
+  CHECK(state->releases == 0);
+  cursor.close();
+  CHECK(state->closes == 1);
 }

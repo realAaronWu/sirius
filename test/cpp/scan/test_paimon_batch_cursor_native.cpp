@@ -25,9 +25,11 @@
 #include <duckdb/common/arrow/arrow.hpp>
 #include <paimon/fs/file_system_factory.h>
 #include <paimon/memory/memory_pool.h>
+#include <paimon/read_context.h>
 #include <paimon/scan_context.h>
 #include <paimon/table/source/data_split.h>
 #include <paimon/table/source/plan.h>
+#include <paimon/table/source/table_read.h>
 #include <paimon/table/source/table_scan.h>
 
 #include <algorithm>
@@ -38,12 +40,10 @@
 #include <functional>
 #include <mutex>
 #include <new>
-#include <random>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <system_error>
-#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -153,6 +153,14 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   {
   }
 
+  std::function<paimon::Status(std::string const&)> before_open;
+  std::function<void()> on_destroy;
+
+  ~counted_parquet_filesystem() override
+  {
+    if (on_destroy) on_destroy();
+  }
+
   std::pair<size_t, size_t> live_and_peak() const
   {
     std::lock_guard lock(_counts->mutex);
@@ -161,12 +169,21 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
 
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& path) const override
   {
+    if (before_open) {
+      auto status = before_open(path);
+      if (!status.ok()) return status;
+    }
     return track(path, _upstream->Open(path));
   }
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(
     paimon::FileStatus const& status) const override
   {
-    return track(status.GetPath(), _upstream->Open(status));
+    auto path = status.GetPath();
+    if (before_open) {
+      auto failure = before_open(path);
+      if (!failure.ok()) return failure;
+    }
+    return track(path, _upstream->Open(status));
   }
   paimon::Result<std::unique_ptr<paimon::OutputStream>> Create(std::string const& path,
                                                                bool overwrite) const override
@@ -271,7 +288,7 @@ TEST_CASE("Paimon cursor reads retained snapshot from real append files",
       REQUIRE(plan.value()->Splits().size() == 2);
     }
     auto cursor =
-      sirius::op::scan::open_paimon_read(metadata, {0}, pool, owners, 1, {}, filesystem);
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, pool, filesystem}, 1, {});
     REQUIRE(cursor);
     std::vector<int64_t> actual;
     size_t batches = 0;
@@ -328,7 +345,7 @@ TEST_CASE("Paimon native cursor prepares one file at a time within a packed spli
   REQUIRE(files[0].file_path != files[1].file_path);
 
   auto cursor =
-    sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}, filesystem);
+    sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, filesystem}, 1, {});
   REQUIRE(cursor);
   std::vector<int64_t> actual;
   size_t first_batch_live = 0;
@@ -355,44 +372,66 @@ TEST_CASE("Paimon native binding preserves empty and refuses inconsistent select
   SECTION("empty binding never plans latest")
   {
     metadata.snapshot_id.reset();
-    REQUIRE_FALSE(sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}));
+    REQUIRE_FALSE(
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("missing retained snapshot is an error")
   {
     metadata.snapshot_id = 9999;
-    REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}));
+    REQUIRE_THROWS(
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("conflicting branch selector")
   {
     metadata.options["branch"] = "other";
     REQUIRE_THROWS_AS(
-      sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}),
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
   }
   SECTION("conflicting numeric selector")
   {
     metadata.options["scan.snapshot-id"] = "2";
     REQUIRE_THROWS_AS(
-      sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}),
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
+  }
+  SECTION("context snapshot overrides a schema default without changing the binding")
+  {
+    auto const options = metadata.schema_json.find("\"options\"");
+    REQUIRE(options != std::string::npos);
+    auto const object = metadata.schema_json.find('{', options);
+    REQUIRE(object != std::string::npos);
+    metadata.schema_json.insert(object + 1, "\"scan.snapshot-id\":\"2\",");
+    metadata.options["scan.snapshot-id"] = "1";
+    auto cursor =
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {});
+    REQUIRE(cursor);
+    std::vector<int64_t> actual;
+    while (cursor->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+      append_ids(schema, array, actual);
+    })) {}
+    std::sort(actual.begin(), actual.end());
+    REQUIRE(actual == std::vector<int64_t>{1, 1, 2});
   }
   SECTION("non-numeric selector cannot override retained binding")
   {
     metadata.options["scan.timestamp-millis"] = "1";
     REQUIRE_THROWS_AS(
-      sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}),
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
   }
   SECTION("empty binding still validates projection")
   {
     metadata.snapshot_id.reset();
-    REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {99}, owners->pool, owners, 1, {}));
+    REQUIRE_THROWS(
+      sirius::op::scan::open_paimon_read(metadata, {99}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("empty binding still validates schema")
   {
     metadata.snapshot_id.reset();
     metadata.schema_json = "{}";
-    REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}));
+    REQUIRE_THROWS(
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("stop precedes native initialization")
   {
@@ -401,8 +440,7 @@ TEST_CASE("Paimon native binding preserves empty and refuses inconsistent select
     REQUIRE_THROWS_AS(sirius::op::scan::open_paimon_read(
                         metadata,
                         {0},
-                        owners->pool,
-                        owners,
+                        {owners, owners->pool, {}},
                         1,
                         sirius::scan_manager::preparation_stop_token(source.get_token())),
                       std::system_error);
@@ -416,11 +454,12 @@ TEST_CASE("Paimon native planning allocation refusal cannot become EOF",
   auto owners   = std::make_shared<native_fixture>();
   auto metadata = fixture_metadata();
   auto pool     = std::make_shared<fault_pool>(true);
-  REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, pool, owners, 1, {}));
+  REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, {owners, pool, {}}, 1, {}));
   REQUIRE(pool->attempts > 0);
   REQUIRE(pool->CurrentUsage() == 0);
   // The failed attempt must not poison a subsequent healthy reader.
-  auto cursor = sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {});
+  auto cursor =
+    sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {});
   REQUIRE(cursor);
   REQUIRE(cursor->consume({}, 1, [](ArrowSchema const&, ArrowArray const&) {}));
   cursor->close();
@@ -434,7 +473,7 @@ TEST_CASE("Paimon native read allocation refusal is terminal and drains",
   auto owners   = std::make_shared<native_fixture>();
   auto metadata = fixture_metadata();
   auto pool     = std::make_shared<fault_pool>(false);
-  auto cursor   = sirius::op::scan::open_paimon_read(metadata, {0}, pool, owners, 1, {});
+  auto cursor   = sirius::op::scan::open_paimon_read(metadata, {0}, {owners, pool, {}}, 1, {});
   REQUIRE(cursor);
   pool->reject = true;
   REQUIRE_THROWS(cursor->consume({}, 1, [](ArrowSchema const&, ArrowArray const&) {}));
@@ -447,6 +486,202 @@ TEST_CASE("Paimon native read allocation refusal is terminal and drains",
   REQUIRE(pool->CurrentUsage() == 0);
 }
 
+TEST_CASE("Paimon native rejects unsupported selectors before filesystem I/O",
+          "[paimon_cursor][paimon_native][paimon_maintainer_review]")
+{
+  using sirius::op::scan::open_paimon_read;
+  auto owners     = std::make_shared<native_fixture>();
+  auto metadata   = fixture_metadata();
+  auto filesystem = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(filesystem.ok());
+  auto counted   = std::make_shared<counted_parquet_filesystem>(std::move(filesystem).value());
+  unsigned opens = 0;
+  counted->before_open = [&](auto const&) {
+    ++opens;
+    return paimon::Status::OK();
+  };
+  auto set_schema_options = [&](std::string const& options) {
+    auto const position = metadata.schema_json.find("\"options\"");
+    REQUIRE(position != std::string::npos);
+    auto const object = metadata.schema_json.find('{', position);
+    REQUIRE(object != std::string::npos);
+    metadata.schema_json.insert(object + 1, options + ",");
+  };
+  auto reject_before_open = [&] {
+    CHECK_THROWS_AS(open_paimon_read(metadata, {0}, {owners, owners->pool, counted}, 1, {}),
+                    std::invalid_argument);
+    CHECK(opens == 0);
+    CHECK(owners->pool->CurrentUsage() == 0);
+  };
+  SECTION("runtime internal option")
+  {
+    metadata.options["__paimon.internal.read-optimized"] = "1";
+    reject_before_open();
+  }
+  SECTION("schema internal option")
+  {
+    set_schema_options("\"__paimon.internal.read-optimized\":\"true\"");
+    reject_before_open();
+  }
+  SECTION("schema snapshot contradicts the binding")
+  {
+    set_schema_options("\"scan.snapshot-id\":\"2\"");
+    reject_before_open();
+  }
+  SECTION("caller managed type cannot hide a format table schema")
+  {
+    set_schema_options("\"type\":\"format-table\"");
+    metadata.options["type"] = "table";
+    metadata.snapshot_id.reset();
+    reject_before_open();
+  }
+  SECTION("caller cannot hide data evolution in the schema")
+  {
+    set_schema_options("\"row-tracking.enabled\":\"true\",\"data-evolution.enabled\":\"true\"");
+    metadata.options["data-evolution.enabled"] = "false";
+    reject_before_open();
+  }
+  SECTION("caller cannot hide deletion vectors in the schema")
+  {
+    set_schema_options("\"deletion-vectors.enabled\":\"1\"");
+    metadata.options["deletion-vectors.enabled"] = "false";
+    reject_before_open();
+  }
+  SECTION("caller cannot enable a different reader profile")
+  {
+    metadata.options["deletion-vectors.enabled"] = "YES";
+    reject_before_open();
+  }
+  SECTION("system table alias")
+  {
+    metadata.path += "$ro";
+    reject_before_open();
+  }
+}
+
+TEST_CASE("Stock Paimon can omit live lower-level rows from the same PK snapshot",
+          "[paimon_cursor][paimon_native][paimon_sdk_oracle]")
+{
+  using sirius::op::scan::paimon_batch_cursor;
+  auto owners   = std::make_shared<native_fixture>();
+  auto metadata = fixture_metadata();
+  metadata.path.replace(
+    metadata.path.find_last_of('/') + 1, std::string::npos, "pk_filter_history");
+  metadata.snapshot_id = 2;
+  std::ifstream file(metadata.path + "/schema/schema-0");
+  REQUIRE(file.good());
+  std::ostringstream schema;
+  schema << file.rdbuf();
+  metadata.schema_json = schema.str();
+  bool const optimized = GENERATE(false, true);
+  auto scan_context =
+    paimon::ScanContextBuilder(metadata.path)
+      .SetTableSchema(metadata.schema_json)
+      .SetOptions({{"scan.mode", "from-snapshot-full"},
+                   {"scan.snapshot-id", "2"},
+                   {"num-levels", "3"},
+                   {"__paimon.internal.read-optimized", optimized ? "true" : "false"}})
+      .WithMemoryPool(owners->pool)
+      .Finish();
+  REQUIRE(scan_context.ok());
+  auto scan = paimon::TableScan::Create(std::move(scan_context).value());
+  REQUIRE(scan.ok());
+  auto plan = scan.value()->CreatePlan();
+  REQUIRE(plan.ok());
+  REQUIRE(plan.value()->SnapshotId() == 2);
+  std::vector<int64_t> rows;
+  if (!plan.value()->Splits().empty()) {
+    auto read_context = paimon::ReadContextBuilder(metadata.path)
+                          .SetTableSchema(metadata.schema_json)
+                          .SetReadFieldIds({0})
+                          .WithMemoryPool(owners->pool)
+                          .Finish();
+    REQUIRE(read_context.ok());
+    auto table_read = paimon::TableRead::Create(std::move(read_context).value());
+    REQUIRE(table_read.ok());
+    auto reader = table_read.value()->CreateReader(plan.value()->Splits());
+    REQUIRE(reader.ok());
+    paimon_batch_cursor cursor(std::move(reader).value(), owners);
+    while (cursor.consume(
+      {}, 10, [&](auto const& schema, auto const& array) { append_ids(schema, array, rows); })) {}
+  }
+  REQUIRE(rows == (optimized ? std::vector<int64_t>{} : std::vector<int64_t>{201}));
+}
+
+TEST_CASE("Paimon native refuses PK tables before filesystem I/O",
+          "[paimon_cursor][paimon_native][paimon_maintainer_review]")
+{
+  auto owners   = std::make_shared<native_fixture>();
+  auto metadata = fixture_metadata();
+  metadata.path.replace(
+    metadata.path.find_last_of('/') + 1, std::string::npos, "pk_filter_history");
+  metadata.snapshot_id = 2;
+  std::ifstream file(metadata.path + "/schema/schema-0");
+  REQUIRE(file.good());
+  std::ostringstream schema;
+  schema << file.rdbuf();
+  metadata.schema_json = schema.str();
+  auto fs              = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(fs.ok());
+  auto counted         = std::make_shared<counted_parquet_filesystem>(std::move(fs).value());
+  unsigned opens       = 0;
+  counted->before_open = [&](auto const&) {
+    ++opens;
+    return paimon::Status::OK();
+  };
+  CHECK_THROWS_AS(
+    sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, counted}, 1, {}),
+    std::invalid_argument);
+  CHECK(opens == 0);
+}
+
+TEST_CASE("Paimon native retires the supplied filesystem before its last module owner",
+          "[paimon_cursor][paimon_native][paimon_maintainer_review]")
+{
+  using sirius::op::scan::open_paimon_read;
+  auto fixture    = std::make_shared<native_fixture>();
+  auto metadata   = fixture_metadata();
+  auto const exit = GENERATE(0, 1, 2, 3);
+  std::stop_source stop;
+  if (exit == 0) metadata.snapshot_id.reset();
+  if (exit == 2) stop.request_stop();
+  auto result = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(result.ok());
+  auto filesystem = std::make_shared<counted_parquet_filesystem>(std::move(result).value());
+  std::array<int, 2> retirement{};
+  size_t events = 0;
+  auto modules  = std::shared_ptr<void>(nullptr, [&](void*) { retirement.at(events++) = 2; });
+  // Alias a non-null pointer, with the same sole ownership/deleter.
+  modules                = std::shared_ptr<void>(std::move(modules), &retirement);
+  auto weak              = std::weak_ptr<void>(modules);
+  filesystem->on_destroy = [&] { retirement.at(events++) = weak.expired() ? -1 : 1; };
+  if (exit == 1)
+    filesystem->before_open = [](auto const&) { return paimon::Status::IOError("open witness"); };
+  auto open = [&] {
+    return open_paimon_read(metadata,
+                            {0},
+                            {std::move(modules), fixture->pool, std::move(filesystem)},
+                            1,
+                            sirius::scan_manager::preparation_stop_token(stop.get_token()));
+  };
+  if (exit == 0) {
+    REQUIRE_FALSE(open());
+  } else if (exit == 1) {
+    REQUIRE_THROWS_WITH(open(), Catch::Matchers::ContainsSubstring("open witness"));
+  } else if (exit == 2) {
+    REQUIRE_THROWS_AS(open(), std::system_error);
+  } else {
+    auto cursor = open();
+    REQUIRE(cursor);
+    CHECK(events == 0);
+    cursor.reset();
+  }
+  CHECK(events == 2);
+  CHECK(retirement == std::array<int, 2>{1, 2});
+  CHECK(weak.expired());
+  CHECK(fixture->pool->CurrentUsage() == 0);
+}
+
 TEST_CASE("Stock Paimon native readers draw column buffers from retained statement backing",
           "[paimon_cursor][paimon_native][paimon_admitted_pool]")
 {
@@ -455,27 +690,30 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
   using sirius::op::scan::detail::paimon_admitted_pool;
   // Stock planning needs a 1 MiB Avro input buffer plus arena overhead and other live allocations.
   constexpr uint64_t bytes = 4 << 20;
-  constexpr sm::unit_key first{1, 0}, second{2, 0};
+  constexpr sm::unit_key first{1, 0}, second{2, 0}, planning{2, 1};
   sm::test::test_reservation_provider provider;
-  provider.grant_bytes = 2 * bytes;
+  provider.grant_bytes = 3 * bytes;
   sm::preparation_ledger ledger(provider);
   std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true},
+                   sm::scan_envelope{{{{}, bytes}}, {}, true},
                    sm::scan_envelope{{{{}, bytes}}, {}, true}};
   auto decision = ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0});
   REQUIRE(decision.deferred);
-  REQUIRE(decision.sigma_retained == 2 * bytes);
+  REQUIRE(decision.sigma_retained == 3 * bytes);
 
+  auto modules   = std::make_shared<native_fixture>();
   auto make_pool = [&](sm::unit_key key) {
     auto permit = ledger.try_acquire_unit(key, bytes);
     REQUIRE(permit);
     auto backing = ledger.allocator(permit).allocate_retained(bytes);
     auto begin   = reinterpret_cast<uintptr_t>(backing.data());
-    return std::pair{paimon_admitted_pool::create(std::move(backing)), begin};
+    return std::pair{paimon_admitted_pool::create(std::move(backing), modules), begin};
   };
   auto [left_pool, left_begin]   = make_pool(first);
   auto [right_pool, right_begin] = make_pool(second);
+  auto planning_pool             = make_pool(planning).first;
   REQUIRE(ledger.permits_in_flight() == 0);
-  REQUIRE(provider.seen->allocated_bytes == 2 * bytes);
+  REQUIRE(provider.seen->allocated_bytes == 3 * bytes);
   {
     auto permit = ledger.acquire_permit(second);
     REQUIRE(permit);
@@ -486,19 +724,18 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
       REQUIRE(error.bound_exceeded);
     }
     CHECK(ledger.bound_exceeded() == 1);
-    CHECK(provider.seen->allocations == 2);
+    CHECK(provider.seen->allocations == 3);
   }
 
-  auto modules              = std::make_shared<native_fixture>();
   auto metadata             = fixture_metadata();
   metadata.snapshot_id      = 2;
   auto const planning_start = std::chrono::steady_clock::now();
-  auto left                 = open_paimon_read(metadata, {0}, left_pool, modules, 1, {});
-  auto right                = open_paimon_read(metadata, {0}, right_pool, modules, 1, {});
+  auto left                 = open_paimon_read(metadata, {0}, {modules, left_pool, {}}, 1, {});
+  auto right = open_paimon_read(metadata, {0}, {modules, right_pool, {}, planning_pool}, 1, {});
   REQUIRE(left);
   REQUIRE(right);
   auto const planning_elapsed = std::chrono::steady_clock::now() - planning_start;
-  auto const planning_peak    = right_pool->peak_live_allocations();
+  auto const planning_peak    = planning_pool->peak_live_allocations();
   auto const reading_start    = std::chrono::steady_clock::now();
 
   left_pool.reset();
@@ -515,8 +752,10 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
         auto address = reinterpret_cast<uintptr_t>(value);
         REQUIRE(address >= begin);
         REQUIRE(address - begin <= bytes - sizeof(*value));
-        CHECK(ledger.charged_bytes(first) + ledger.charged_bytes(second) == 2 * bytes);
-        CHECK(provider.seen->allocated_bytes == 2 * bytes);
+        CHECK(ledger.charged_bytes(first) + ledger.charged_bytes(second) +
+                ledger.charged_bytes(planning) ==
+              3 * bytes);
+        CHECK(provider.seen->allocated_bytes == 3 * bytes);
         REQUIRE(values.size() < 4);
         values.push_back(*value);
         return;
@@ -559,9 +798,8 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
       std::string diagnostic;
       try {
         (void)right->consume({}, 1, [&](ArrowSchema const&, ArrowArray const&) { ++publications; });
-      } catch (std::bad_alloc const& error) {
-        // The stock reader lets this allocation refusal escape directly from NextBatch.
-        REQUIRE(typeid(error) == typeid(std::bad_alloc));
+      } catch (sm::preparation_resource_error const& error) {
+        REQUIRE(error.bound_exceeded);
         failure    = std::current_exception();
         diagnostic = error.what();
       }
@@ -577,7 +815,7 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
     REQUIRE(repeat.second == first.second);
     REQUIRE(right_pool->capacity_refusals() == refused);
     REQUIRE(publications == 0);
-    REQUIRE(provider.seen->allocations == 2);
+    REQUIRE(provider.seen->allocations == 3);
     pressure.clear();
 
     // The terminal reader cannot retry. An independent source and a fresh cursor can.
@@ -585,7 +823,7 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
     right->close();
     right.reset();
     REQUIRE(right_pool->CurrentUsage() == 0);
-    right = open_paimon_read(metadata, {0}, right_pool, modules, 1, {});
+    right = open_paimon_read(metadata, {0}, {modules, right_pool, {}, planning_pool}, 1, {});
     REQUIRE(right);
     while (read(*right, right_begin, right_values)) {}
   }
@@ -604,26 +842,32 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
   CAPTURE(planning_peak, right_pool->peak_live_allocations(), right_pool->MaxMemoryUsage());
   CHECK(planning_peak > 0);
   CHECK(right_pool->invalid_free_requests() == 0);
+  CHECK(planning_pool->invalid_free_requests() == 0);
+  CHECK(ledger.charged_bytes(planning) == bytes);
+  planning_pool.reset();  // right retains the planning backing independently of the read pool.
+  CHECK(ledger.charged_bytes(planning) == bytes);
 
   left->close();
   REQUIRE(ledger.charged_bytes(first) == bytes);
   left.reset();
   REQUIRE(ledger.charged_bytes(first) == 0);
   REQUIRE(ledger.charged_bytes(second) == bytes);
-  REQUIRE(provider.seen->allocated_bytes == bytes);
+  REQUIRE(provider.seen->allocated_bytes == 2 * bytes);
   right->close();
   right.reset();
   REQUIRE(right_pool->CurrentUsage() == 0);
+  REQUIRE(ledger.charged_bytes(planning) == 0);
   right_pool.reset();
   REQUIRE(ledger.charged_bytes(second) == 0);
   REQUIRE(provider.seen->allocated_bytes == 0);
   ledger.retire_unit(first);
   ledger.retire_unit(second);
+  ledger.retire_unit(planning);
   REQUIRE(ledger.tracked_units() == 0);
 }
 
-TEST_CASE("Paimon admitted reallocation preserves the old buffer on physical exhaustion",
-          "[paimon_cursor][paimon_admitted_pool]")
+TEST_CASE("Paimon admitted pool can shrink an allocation in a saturated arena",
+          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner]")
 {
   namespace sm = sirius::scan_manager;
   using sirius::op::scan::detail::paimon_admitted_pool;
@@ -636,52 +880,44 @@ TEST_CASE("Paimon admitted reallocation preserves the old buffer on physical exh
   REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
   auto permit = ledger.try_acquire_unit(key, bytes);
   REQUIRE(permit);
-  auto pool = paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes));
-  permit.release();
-
-  constexpr size_t old_size = bytes / 3, new_size = old_size * 2;
-  auto* old = static_cast<char*>(pool->Malloc(old_size, 256));
-  REQUIRE(reinterpret_cast<uintptr_t>(old) % 256 == 0);
-  std::memset(old, 0x5a, old_size);
-  REQUIRE_THROWS_AS(pool->Realloc(old, old_size, new_size, 256), std::bad_alloc);
-  auto const old_extent = pool->CurrentUsage();
-  CHECK(old_extent > old_size);
-  CHECK(pool->MaxMemoryUsage() == old_extent);
-  int unrelated = 0;
-  pool->Free(old, old_size - 1);
-  CHECK(pool->invalid_free_requests() == 1);
-  pool->Free(&unrelated, sizeof(unrelated), 64);
-  CHECK(pool->invalid_free_requests() == 2);
-  pool->Free(old + 16, old_size - 16);
-  pool->Free(old + 1, old_size - 1);
-  CHECK(pool->invalid_free_requests() == 4);
-  CHECK(pool->CurrentUsage() == old_extent);
-  REQUIRE_THROWS_AS(pool->Realloc(nullptr, 1, 8), std::bad_alloc);
-  REQUIRE_THROWS_AS(pool->Realloc(&unrelated, sizeof(unrelated), 8), std::bad_alloc);
-  REQUIRE_THROWS_AS(pool->Realloc(old, old_size - 1, 8), std::bad_alloc);
-  CHECK(pool->CurrentUsage() == old_extent);
-  CHECK(std::all_of(old, old + old_size, [](char value) { return value == 0x5a; }));
-  REQUIRE_THROWS_AS(pool->Realloc(old + 16, old_size - 16, 8), std::bad_alloc);
-  pool->Free(old, old_size);
-  pool->Free(old, old_size);
-  CHECK(pool->invalid_free_requests() == 5);
-  // The larger request alone fits. The refused peak came from the live overlap.
-  auto* larger = pool->Malloc(new_size, 256);
-  REQUIRE(larger != nullptr);
-  pool->Free(larger, new_size, 256);
-  REQUIRE(pool->CurrentUsage() == 0);
-  CHECK(provider.seen->allocations == 1);
+  auto pool      = paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes),
+                                           std::make_shared<int>(0));
+  auto* original = static_cast<char*>(pool->Malloc(4096, 64));
+  std::memset(original, 0x5a, 4096);
+  std::vector<void*> pressure;
+  for (;;) {
+    try {
+      pressure.push_back(pool->Malloc(64, 64));
+    } catch (std::bad_alloc const&) {
+      break;
+    }
+  }
+  auto const usage    = pool->CurrentUsage();
+  auto const refusals = pool->capacity_refusals();
+  char* shrunk        = nullptr;
+  try {
+    shrunk = static_cast<char*>(pool->Realloc(original, 4096, 2048, 64));
+  } catch (std::bad_alloc const&) {
+  }
+  auto const usage_after = pool->CurrentUsage();
+  for (auto* block : pressure)
+    pool->Free(block, 64);
+  pool->Free(shrunk ? shrunk : original, shrunk ? 2048 : 4096);
+  CHECK(static_cast<void const*>(shrunk) == static_cast<void const*>(original));
+  CHECK(pool->capacity_refusals() == refusals);
+  CHECK(usage_after < usage);
+  CHECK(pool->invalid_free_requests() == 0);
+  CHECK(pool->CurrentUsage() == 0);
   pool.reset();
-  REQUIRE(provider.seen->allocated_bytes == 0);
-  REQUIRE(ledger.charged_bytes(key) == 0);
+  CHECK(ledger.charged_bytes(key) == 0);
 }
 
-TEST_CASE("Paimon admitted pool preserves aligned live allocations under mixed requests",
-          "[paimon_cursor][paimon_admitted_pool]")
+TEST_CASE("Paimon admitted pool preserves backing for an outstanding SDK block",
+          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner]")
 {
   namespace sm = sirius::scan_manager;
   using sirius::op::scan::detail::paimon_admitted_pool;
-  constexpr uint64_t bytes = 128 << 10;
+  constexpr uint64_t bytes = 8192;
   constexpr sm::unit_key key{1, 0};
   sm::test::test_reservation_provider provider;
   provider.grant_bytes = bytes;
@@ -690,75 +926,171 @@ TEST_CASE("Paimon admitted pool preserves aligned live allocations under mixed r
   REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
   auto permit = ledger.try_acquire_unit(key, bytes);
   REQUIRE(permit);
-  auto pool = paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes));
+  auto pool = paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes),
+                                           std::make_shared<int>(0));
+  struct stock_block {
+    paimon::MemoryPool* pool;
+    void* data;
+  };
+  auto const invalid_free = GENERATE(false, true);
+  auto const diagnoses    = paimon_admitted_pool::quarantined_pools();
+  auto* block             = pool->Malloc(145);
+  if (invalid_free) {
+    pool->Free(block, 144);
+    pool->Free(block, 145);
+    REQUIRE(pool->CurrentUsage() == 0);
+  }
+  stock_block borrowed{pool.get(), block};
+  pool.reset();
+  // Never use the borrowed pointers unless the actual storage and charge survived.
+  REQUIRE(provider.seen->allocated_bytes == bytes);
+  REQUIRE(ledger.charged_bytes(key) == bytes);
+  CHECK(paimon_admitted_pool::quarantined_pools() == diagnoses + 1);
+  if (!invalid_free) {
+    borrowed.pool->Free(borrowed.data, 145);
+    CHECK(borrowed.pool->CurrentUsage() == 0);
+  }
   permit.release();
+  ledger.retire_unit(key);
+  ledger.close();
+  CHECK(ledger.charged_bytes(key) == bytes);
+  CHECK(provider.seen->allocated_bytes == bytes);
+}
 
-  REQUIRE(pool->Malloc(0) == nullptr);
-  REQUIRE_THROWS_AS(pool->Malloc(1, 3), std::bad_alloc);
-  auto* small = static_cast<unsigned char*>(pool->Malloc(11, 1));
-  std::memset(small, 0x4b, 11);
-  auto* aligned = static_cast<unsigned char*>(pool->Realloc(small, 11, 11, 4096));
-  REQUIRE(reinterpret_cast<uintptr_t>(aligned) % 4096 == 0);
-  REQUIRE(std::all_of(aligned, aligned + 11, [](auto c) { return c == 0x4b; }));
-  REQUIRE(pool->Realloc(aligned, 11, 0) == nullptr);
+TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
+          "[paimon_cursor][paimon_pool_corner][paimon_pool_lifetime]")
+{
+  namespace sm = sirius::scan_manager;
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  constexpr uint64_t bytes = 4 << 20;
+  constexpr sm::unit_key key{1, 0};
+  auto const leave_live_block = GENERATE(false, true);
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = bytes;
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto permit = ledger.try_acquire_unit(key, bytes);
+  REQUIRE(permit);
+  // The fixture keeps the stock DSOs mapped while the per-query owner is observed separately.
+  auto modules                        = std::make_shared<native_fixture>();
+  std::weak_ptr<void> module_lifetime = modules;
+  std::shared_ptr<void> unowned_alias(std::shared_ptr<void>{}, modules.get());
+  REQUIRE(unowned_alias);
+  REQUIRE_THROWS_WITH(
+    paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), unowned_alias),
+    "Paimon admitted pool needs a module pin");
+  CHECK(ledger.charged_bytes(key) == 0);
+  auto pool =
+    paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+  std::shared_ptr<void> wrong_owner(modules.get(), [](void*) {});
+  REQUIRE_THROWS_WITH(open_paimon_read(fixture_metadata(), {0}, {wrong_owner, pool, {}}, 1, {}),
+                      "Paimon admitted pool and reader module pins differ");
+  CHECK(pool->MaxMemoryUsage() == 0);
+  auto cursor = open_paimon_read(fixture_metadata(), {0}, {modules, pool, {}}, 1, {});
+  REQUIRE(cursor);
+  REQUIRE(cursor->consume({}, 1, [](ArrowSchema const&, ArrowArray const&) {}));
+  auto* borrowed_pool = static_cast<paimon::MemoryPool*>(pool.get());
+  auto* borrowed_data = leave_live_block ? borrowed_pool->Malloc(96) : nullptr;
+  pool.reset();
+  modules.reset();
+  cursor->close();
+  cursor.reset();
+  if (leave_live_block) {
+    REQUIRE(ledger.charged_bytes(key) == bytes);
+    CHECK_FALSE(module_lifetime.expired());
+    borrowed_pool->Free(borrowed_data, 96);
+    CHECK_FALSE(module_lifetime.expired());
+    CHECK(borrowed_pool->CurrentUsage() == 0);
+    CHECK(ledger.charged_bytes(key) == bytes);
+  } else {
+    CHECK(module_lifetime.expired());
+    CHECK(ledger.charged_bytes(key) == 0);
+  }
+}
 
-  auto const seed = GENERATE(17u, 1481u, 88933u);
-  std::mt19937 rng(seed);
-  constexpr std::array<uint64_t, 4> alignments{1, 8, 64, 4096};
-  struct allocation {
-    unsigned char* data   = nullptr;
-    size_t bytes          = 0;
-    unsigned char pattern = 0;
-  };
-  std::array<allocation, 256> live{};
-  auto verify = [](allocation const& item) {
-    if (item.data)
-      REQUIRE(
-        std::all_of(item.data, item.data + item.bytes, [&](auto c) { return c == item.pattern; }));
-  };
-  unsigned successes = 0;
-  for (unsigned i = 0; i < 100'000; ++i) {
-    auto& item = live[rng() % live.size()];
-    verify(item);
-    if (item.data && rng() % 4 == 0) {
-      pool->Free(item.data, item.bytes);
-      item = {};
-      continue;
-    }
-    auto const size      = 1 + rng() % 1024;
-    auto const alignment = alignments[rng() % alignments.size()];
-    auto const occupied  = pool->CurrentUsage();
-    unsigned char* data;
-    try {
-      data = static_cast<unsigned char*>(pool->Realloc(item.data, item.bytes, size, alignment));
-    } catch (std::bad_alloc const&) {
-      REQUIRE(pool->CurrentUsage() == occupied);
-      verify(item);
-      continue;
-    }
-    REQUIRE(data);
-    REQUIRE(reinterpret_cast<uintptr_t>(data) % alignment == 0);
-    if (item.data)
-      REQUIRE(std::all_of(data,
-                          data + std::min(item.bytes, static_cast<size_t>(size)),
-                          [&](auto c) { return c == item.pattern; }));
-    auto const pattern = static_cast<unsigned char>(1 + rng() % 255);
-    std::memset(data, pattern, size);
-    item = {data, static_cast<size_t>(size), pattern};
-    ++successes;
+TEST_CASE("Stock Paimon plan classifies a translated Avro arena refusal",
+          "[paimon_cursor][paimon_pool_corner][paimon_pool_planning_failure]")
+{
+  namespace sm = sirius::scan_manager;
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  constexpr uint64_t bytes = 64 << 10;
+  constexpr sm::unit_key key{1, 0};
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = bytes;
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto permit = ledger.try_acquire_unit(key, bytes);
+  REQUIRE(permit);
+  auto modules = std::make_shared<native_fixture>();
+  auto planner =
+    paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+  bool bounded = false;
+  try {
+    (void)open_paimon_read(fixture_metadata(), {0}, {modules, modules->pool, {}, planner}, 1, {});
+  } catch (sm::preparation_resource_error const& error) {
+    bounded = error.bound_exceeded;
+  } catch (std::runtime_error const& error) {
+    INFO(error.what());
+    CHECK(false);
   }
-  REQUIRE(successes > 1'000);
-  REQUIRE(pool->capacity_refusals() > 0);
-  for (auto const& item : live) {
-    verify(item);
-    if (item.data) pool->Free(item.data, item.bytes);
+  CHECK(bounded);
+  CHECK(planner->capacity_refusals() > 0);
+  CHECK(planner->CurrentUsage() == 0);
+  CHECK(modules->pool->MaxMemoryUsage() == 0);
+  planner.reset();
+  CHECK(ledger.charged_bytes(key) == 0);
+}
+
+TEST_CASE("Stock Paimon retains the selected manifest error despite a sibling arena refusal",
+          "[paimon_cursor][paimon_pool_corner][paimon_pool_causal_failure]")
+{
+  namespace sm = sirius::scan_manager;
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  constexpr uint64_t bytes = 64 << 10;
+  constexpr sm::unit_key key{1, 0};
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = bytes;
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto permit = ledger.try_acquire_unit(key, bytes);
+  REQUIRE(permit);
+  auto modules = std::make_shared<native_fixture>();
+  auto planner =
+    paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+  auto metadata = fixture_metadata();
+  auto local    = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem     = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  unsigned base_opens = 0, delta_opens = 0;
+  filesystem->before_open = [&](std::string const& path) {
+    if (path.find("/manifest/manifest-list-") == std::string::npos) return paimon::Status::OK();
+    if (path.ends_with("-0")) {
+      ++base_opens;
+      return paimon::Status::Invalid("selected base manifest diagnostic");
+    }
+    if (path.ends_with("-1")) ++delta_opens;
+    return paimon::Status::OK();
+  };
+  try {
+    (void)open_paimon_read(metadata, {0}, {modules, modules->pool, filesystem, planner}, 1, {});
+    FAIL("the base manifest open failed");
+  } catch (sm::preparation_resource_error const& error) {
+    FAIL_CHECK(error.what());
+  } catch (std::runtime_error const& error) {
+    CHECK(std::string_view(error.what()).find("selected base manifest diagnostic") !=
+          std::string_view::npos);
   }
-  REQUIRE(pool->CurrentUsage() == 0);
-  REQUIRE(pool->invalid_free_requests() == 0);
-  // This can fit only after the occupied and free extents have coalesced.
-  constexpr auto near_full = bytes * 31 / 32;
-  auto* whole              = pool->Malloc(near_full);
-  REQUIRE(pool->CurrentUsage() > near_full);
-  pool->Free(whole, near_full);
-  REQUIRE(pool->CurrentUsage() == 0);
+  CHECK(base_opens == 1);
+  CHECK(delta_opens == 1);
+  CHECK(planner->capacity_refusals() > 0);
+  CHECK(planner->CurrentUsage() == 0);
+  CHECK(modules->pool->MaxMemoryUsage() == 0);
+  planner.reset();
+  CHECK(ledger.charged_bytes(key) == 0);
 }

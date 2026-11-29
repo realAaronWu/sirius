@@ -1036,16 +1036,37 @@ contain `arrow/c/abi.h` and can point to the matching Arrow install used to buil
 Paimon. Tests load LocalFS, Avro and Parquet shared modules from the same Paimon
 installation. The runtime loader must resolve the matching core and C++ runtimes.
 
+The component accepts ordinary managed append-only tables on the main branch.
+It rejects primary-key schemas, SDK system-table aliases, data evolution, and
+deletion vectors before planning. It checks the table profile in the schema and
+caller options separately, then follows the SDK's caller precedence for scan
+selectors. SDK-internal options and alternate scan selectors are rejected.
+The native reader fixes the scan mode and snapshot ID to the bound full snapshot.
+
 The first job on the native worker plans the retained snapshot and opens one
 cursor. It can also read its first batch. Each later job reads at most one batch
 from that cursor, including when moving across splits. The native path forces
 `read.preparation-window=1` so the SDK prepares one file reader at a time within
-a split. CPU decode feeds GPU import serially through the cursor. The stop token
+an append/raw split. CPU decode feeds GPU import serially through the cursor. The stop token
 is checked around SDK calls. An active stock SDK call must complete before it
 can be drained. The reader uses SDK I/O independently of Sirius's Parquet caches.
 
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
+
+The admitted SDK pool uses retained host backing supplied by the caller.
+Planning and reading can use separate retained allocations so the plan's
+pool charge survives alongside the reader's. The pool bounds only allocations
+routed through it. Production admission still needs independently derived
+planning and reader block sizes for each supported profile, along with bounds
+for SDK work outside the pools. A pool retired with live allocations or an
+invalid free keeps its backing charged and its SDK module owner live, and
+reports a diagnostic. For this opt-in route, keep the Sirius image resident
+for the lifetime of the process.
+The pinned SDK can wrap an arena exception as an invalid status. The adapter
+needs both the arena's diagnostic on the selected error and a matching refusal
+from that call to classify it. An out-of-memory status without that provenance
+keeps its ordinary resource classification.
 
 ## Key Files
 
