@@ -21,7 +21,10 @@
 #include "scan/paimon_native_test_fixture.hpp"
 #include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "utils/isolated_test_process.hpp"
 
+#include <cucascade/memory/memory_reservation_manager.hpp>
+#include <cucascade/memory/memory_space.hpp>
 #include <duckdb/common/arrow/arrow.hpp>
 #include <paimon/fs/file_system_factory.h>
 #include <paimon/memory/memory_pool.h>
@@ -35,6 +38,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -230,6 +234,18 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   std::shared_ptr<paimon::FileSystem> _upstream;
   std::shared_ptr<parquet_stream_counts> _counts = std::make_shared<parquet_stream_counts>();
 };
+
+// Each destructive scenario starts a new process so the process-lifetime guard is
+// independent of Catch2 ordering and sections in the ordinary test process.
+char const* quarantine_child() { return std::getenv("SIRIUS_PAIMON_QUARANTINE_CHILD"); }
+
+void run_quarantine_child(std::string const& scenario)
+{
+  auto const name = Catch::getResultCapture().getCurrentTestName();
+  sirius::test::child_process_environment environment(
+    {{"SIRIUS_PAIMON_QUARANTINE_CHILD", scenario}});
+  sirius::test::require_test_child(sirius::test::run_test_child(name, environment));
+}
 
 void append_ids(ArrowSchema const& schema, ArrowArray const& array, std::vector<int64_t>& actual)
 {
@@ -867,8 +883,14 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
 }
 
 TEST_CASE("Paimon admitted pool can shrink an allocation in a saturated arena",
-          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner]")
+          "[paimon_cursor][paimon_admitted_pool][paimon_pool_corner][paimon_pool_quarantine]")
 {
+  auto const* scenario = quarantine_child();
+  if (!scenario) {
+    run_quarantine_child("outstanding");
+    run_quarantine_child("invalid free");
+    return;
+  }
   namespace sm = sirius::scan_manager;
   using sirius::op::scan::detail::paimon_admitted_pool;
   constexpr uint64_t bytes = 8192;
@@ -932,7 +954,7 @@ TEST_CASE("Paimon admitted pool preserves backing for an outstanding SDK block",
     paimon::MemoryPool* pool;
     void* data;
   };
-  auto const invalid_free = GENERATE(false, true);
+  auto const invalid_free = std::string_view(scenario) == "invalid free";
   auto const diagnoses    = paimon_admitted_pool::quarantined_pools();
   auto* block             = pool->Malloc(145);
   if (invalid_free) {
@@ -958,19 +980,44 @@ TEST_CASE("Paimon admitted pool preserves backing for an outstanding SDK block",
 }
 
 TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
-          "[paimon_cursor][paimon_pool_corner][paimon_pool_lifetime]")
+          "[paimon_cursor][paimon_pool_corner][paimon_pool_lifetime][paimon_pool_quarantine]")
 {
+  auto const* scenario = quarantine_child();
+  if (!scenario) {
+    run_quarantine_child("graceful");
+    run_quarantine_child("quarantine");
+    return;
+  }
   namespace sm = sirius::scan_manager;
   using sirius::op::scan::open_paimon_read;
   using sirius::op::scan::detail::paimon_admitted_pool;
+  namespace cm             = cucascade::memory;
   constexpr uint64_t bytes = 4 << 20;
   constexpr sm::unit_key key{1, 0};
-  auto const leave_live_block = GENERATE(false, true);
-  sm::test::test_reservation_provider provider;
-  provider.grant_bytes = bytes;
-  sm::preparation_ledger ledger(provider);
-  std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
-  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  constexpr sm::memory_space_id host{cm::Tier::HOST, 0};
+  bool const leave_live_block = std::string_view(scenario) == "quarantine";
+  cm::host_memory_space_config config;
+  config.numa_id              = 0;
+  config.memory_capacity      = 6 * bytes;
+  config.block_size           = bytes;
+  config.pool_size            = 6;
+  config.initial_number_pools = 1;
+  auto host_owner =
+    std::make_shared<cm::memory_reservation_manager>(std::vector<cm::memory_space_config>{config});
+  std::weak_ptr host_lifetime = host_owner;
+  auto* manager               = host_owner.get();
+  auto* host_space            = manager->get_memory_space(cm::Tier::HOST, 0);
+  REQUIRE(host_space);
+  auto* resource          = host_space->get_memory_resource_of<cm::Tier::HOST>();
+  auto const initial_free = resource->get_free_blocks();
+  auto provider           = std::make_unique<sm::host_reservation_provider>(*manager, host_owner);
+  auto ledger_owner       = std::make_unique<sm::preparation_ledger>(*provider);
+  auto& ledger            = *ledger_owner;
+  std::array scans{sm::scan_envelope{{{{2 * bytes}, bytes}}, {}, true}};
+  auto const decision = ledger.admit(scans, host);
+  REQUIRE(decision.deferred);
+  REQUIRE(decision.c_obtained == 3 * bytes);
+  REQUIRE(manager->get_active_reservation_count() == 1);
   auto permit = ledger.try_acquire_unit(key, bytes);
   REQUIRE(permit);
   // The fixture keeps the stock DSOs mapped while the per-query owner is observed separately.
@@ -1008,6 +1055,33 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
     CHECK(module_lifetime.expired());
     CHECK(ledger.charged_bytes(key) == 0);
   }
+  permit.release();
+  ledger_owner.reset();
+  provider.reset();
+  CHECK(manager->get_active_reservation_count() == (leave_live_block ? 1 : 0));
+  CHECK(resource->get_free_blocks() == initial_free - (leave_live_block ? 1 : 0));
+  host_owner.reset();
+  CHECK(host_lifetime.expired() == !leave_live_block);
+  if (!leave_live_block) return;
+
+  // Use a different statement and verify failure rolls back its attempted pool charge.
+  sm::test::test_reservation_provider next_provider;
+  next_provider.grant_bytes = bytes;
+  sm::preparation_ledger next(next_provider);
+  std::array next_scans{sm::scan_envelope{{{{}, bytes}}, {}, true}};
+  REQUIRE(next.admit(next_scans, host).deferred);
+  auto next_permit = next.try_acquire_unit(key, bytes);
+  REQUIRE(next_permit);
+  try {
+    (void)paimon_admitted_pool::create(next.allocator(next_permit).allocate_retained(bytes),
+                                       std::make_shared<int>(0));
+    FAIL("creating an admitted pool after quarantine must fail");
+  } catch (sirius::transparent::classified_execution_error const& error) {
+    CHECK(error.cause == sirius::transparent::late_failure_cause::other);
+    CHECK(error.reason == "paimon_pool_quarantined");
+  }
+  CHECK(next.charged_bytes(key) == 0);
+  CHECK(next_provider.seen->allocated_bytes == 0);
 }
 
 TEST_CASE("Stock Paimon plan classifies a translated Avro arena refusal",
