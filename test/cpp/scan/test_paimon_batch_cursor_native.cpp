@@ -1605,7 +1605,7 @@ TEST_CASE("Stock Paimon admitted pools retire on every reader exit",
   auto filesystem         = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
   bool refuse_parquet     = false;
   unsigned io_failures    = 0;
-  filesystem->before_open = [&](std::string const& path) {
+  filesystem->before_open = [&](std::string const& path, bool) {
     if (refuse_parquet && path.ends_with(".parquet")) {
       ++io_failures;
       return paimon::Status::IOError("admitted retirement I/O witness");
@@ -1909,7 +1909,7 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
   REQUIRE(local.ok());
   auto filesystem         = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
   unsigned opens          = 0;
-  filesystem->before_open = [&](std::string const&) {
+  filesystem->before_open = [&](std::string const&, bool) {
     ++opens;
     return paimon::Status::OK();
   };
