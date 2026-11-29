@@ -170,6 +170,7 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
   auto const planning_probe = environment.planning_pool
                                 ? probe_pool(*environment.planning_pool, environment.modules)
                                 : read_probe;
+  if (read_probe.pool || planning_probe.pool) detail::paimon_admitted_pool::check_admission();
   std::set<int32_t> unique;
   for (auto id : ids)
     if (id < 0 || !unique.insert(id).second)
