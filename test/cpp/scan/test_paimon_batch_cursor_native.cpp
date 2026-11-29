@@ -21,7 +21,7 @@
 #include "scan/paimon_native_test_fixture.hpp"
 #include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/preparation_test_support.hpp"
-#include "utils/isolated_test_process.hpp"
+#include "utils/isolated_checkpoint_test.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
 #include <cucascade/memory/memory_reservation_manager.hpp>
@@ -327,8 +327,11 @@ void run_quarantine_child(std::string const& scenario)
                                                        {"SIRIUS_PAIMON_QUARANTINE_TEST", name},
                                                        {"SIRIUS_TEST_LOG_DIR", logs.directory}},
                                                       {"SIRIUS_TEST_S3_AUTO"});
-  sirius::test::require_isolated_test_process(
-    sirius::test::run_isolated_test_process(name, environment));
+  auto const result = sirius::test::run_test_child(name, environment);
+  INFO("quarantine scenario: " << scenario << "\nchild output:\n" << result.output);
+  REQUIRE_FALSE(result.timed_out);
+  REQUIRE(result.signal == -1);
+  REQUIRE(result.exit_code == 0);
 }
 
 class held_pool_allocation {

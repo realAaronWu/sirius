@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 GROUPS = {
     "cursor": (
         "[paimon_cursor]",
-        30,
+        39,
         {
             "Paimon cursor reads retained snapshot from real append files",
             "Paimon native rejects unsupported selectors before filesystem I/O",
@@ -22,6 +22,12 @@ GROUPS = {
             "Paimon ignores snapshot stream Close errors across planning stop",
             "Paimon preserves a manifest read error before a refused planning open",
             "Paimon planning stops between reads of an already open manifest",
+            "Paimon admitted pool preserves backing for an outstanding SDK block",
+            "Paimon admitted quarantine retains the native module lifetime",
+            "Stock Paimon admitted pools retire on every reader exit",
+            "Stock Paimon plan classifies a translated Avro arena refusal",
+            "Stock Paimon retains the selected manifest error despite a sibling arena refusal",
+            "Paimon observed planning stop takes priority over a manifest arena refusal",
         },
     ),
     "worker": (
