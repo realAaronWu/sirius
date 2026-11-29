@@ -12,11 +12,16 @@ import xml.etree.ElementTree as ET
 GROUPS = {
     "cursor": (
         "[paimon_cursor]",
-        20,
+        30,
         {
             "Paimon cursor reads retained snapshot from real append files",
             "Paimon native rejects unsupported selectors before filesystem I/O",
             "Paimon native retires the supplied filesystem before its last module owner",
+            "Paimon caps the bound snapshot before reading from its open stream",
+            "Paimon ignores snapshot hint I/O errors across planning stop",
+            "Paimon ignores snapshot stream Close errors across planning stop",
+            "Paimon preserves a manifest read error before a refused planning open",
+            "Paimon planning stops between reads of an already open manifest",
         },
     ),
     "worker": (
@@ -89,7 +94,9 @@ def verify_reports(discovery_path, execution_path, minimum, required):
     if (
         not passes.isdecimal()
         or int(passes) < 1
-        or any(counts.get(key) != "0" for key in ("failures", "expectedFailures", "skips"))
+        or any(
+            counts.get(key) != "0" for key in ("failures", "expectedFailures", "skips")
+        )
     ):
         raise ValueError("Catch2 did not report all assertions as passed without skips")
     for case in cases:
