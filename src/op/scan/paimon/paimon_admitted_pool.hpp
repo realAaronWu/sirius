@@ -3,6 +3,7 @@
 
 #include "op/scan/paimon/admitted_arena.hpp"
 #include "scan_manager/preparation_ledger.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <paimon/memory/memory_pool.h>
 
@@ -21,6 +22,7 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
   static std::shared_ptr<paimon_admitted_pool> create(scan_manager::charged_block backing,
                                                       std::shared_ptr<void> module_owner)
   {
+    check_admission();
     if (!module_owner || module_owner.use_count() == 0)
       throw std::invalid_argument("Paimon admitted pool needs a module pin");
     if (!backing || !backing.retained() ||
@@ -60,6 +62,16 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
   {
     return !module_owner_.owner_before(modules) && !modules.owner_before(module_owner_);
   }
+  // The first quarantine publication closes admission for this process. A caller
+  // that observes an empty list has crossed admission and can finish if it races
+  // with that publication. Existing SDK borrowers must still be able to drain.
+  static void check_admission()
+  {
+    if (quarantine_.load(std::memory_order_acquire))
+      throw transparent::classified_execution_error(transparent::late_failure_cause::other,
+                                                    "Paimon admitted pool is quarantined",
+                                                    "paimon_pool_quarantined");
+  }
   static uint64_t quarantined_pools() noexcept
   {
     return quarantined_count_.load(std::memory_order_relaxed);
@@ -75,7 +87,8 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
   {
     if (!pool->arena_.can_release_backing()) {
       // The SDK can store a raw MemoryPool pointer in an outstanding allocation.
-      // Retain the object, SDK module pin and ledger charge for the process lifetime.
+      // The charge keeps the ledger's entire HOST reservation and its lifetime
+      // owner (the SiriusContext) alive, along with the object and SDK module pin.
       // This path must not allocate, even after an allocation failure.
       auto* head = quarantine_.load(std::memory_order_relaxed);
       do {
@@ -85,7 +98,7 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
       quarantined_count_.fetch_add(1, std::memory_order_relaxed);
       std::fputs(
         "Paimon admitted pool retired with live allocations or invalid frees; "
-        "retaining its charged backing\n",
+        "retaining the statement HOST grant and its owner; disabling new admitted Paimon work\n",
         stderr);
       return;
     }
