@@ -31,13 +31,14 @@ struct isolated_test_process_result {
 inline isolated_test_process_result run_isolated_test_process(
   std::string const& test_name, child_process_environment& environment)
 {
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> log(std::tmpfile(), &std::fclose);
+  auto close_log = [](std::FILE* file) { std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close_log)> log(std::tmpfile(), close_log);
   REQUIRE(log);
   auto const fd = ::fileno(log.get());
   REQUIRE(fd > STDERR_FILENO);
 
-  std::vector<std::string> arguments{
-    "sirius_unittest", test_name, "--reporter", "compact", "--warn", "NoTests"};
+  // The pinned Catch2 returns a failure status for an unmatched exact selector.
+  std::vector<std::string> arguments{"sirius_unittest", test_name, "--reporter", "compact"};
   std::vector<char*> argv;
   for (auto& argument : arguments) {
     argv.push_back(argument.data());
@@ -46,8 +47,11 @@ inline isolated_test_process_result run_isolated_test_process(
 
   posix_spawn_file_actions_t actions;
   REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
-  std::unique_ptr<posix_spawn_file_actions_t, decltype(&::posix_spawn_file_actions_destroy)>
-    close_actions(&actions, &::posix_spawn_file_actions_destroy);
+  auto destroy_actions = [](posix_spawn_file_actions_t* actions) {
+    ::posix_spawn_file_actions_destroy(actions);
+  };
+  std::unique_ptr<posix_spawn_file_actions_t, decltype(destroy_actions)> close_actions(
+    &actions, destroy_actions);
   REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0);
   REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0);
   REQUIRE(::posix_spawn_file_actions_addclose(&actions, fd) == 0);
