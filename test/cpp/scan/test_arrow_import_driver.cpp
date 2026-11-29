@@ -4209,7 +4209,7 @@ TEST_CASE("Paimon admitted multi-file scan preserves backpressure through GPU re
       CHECK(plan_owner.expired());
       CHECK(read_owner.expired());
       CHECK(filesystem->live_and_peak().first == 0);
-      auto replacement_claim = h.ledger->try_acquire_unit(arenas, 2 * arena_bytes);
+      auto replacement_claim = h.ledger->acquire_permit(arenas);
       REQUIRE(replacement_claim);
       auto reuse  = h.ledger->allocator(replacement_claim);
       auto first  = reuse.allocate_retained(arena_bytes);
