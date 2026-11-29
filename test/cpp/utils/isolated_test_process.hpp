@@ -21,15 +21,15 @@
 #include <vector>
 namespace sirius::test {
 using namespace std::chrono_literals;
-struct child_result {
+struct isolated_test_process_result {
   bool timed_out = false;
   int exit_code  = -1;
   int signal     = -1;
   std::string output;
 };
 
-inline child_result run_isolated_test_process(std::string const& test_name,
-                                              child_process_environment& environment)
+inline isolated_test_process_result run_isolated_test_process(
+  std::string const& test_name, child_process_environment& environment)
 {
   std::unique_ptr<std::FILE, decltype(&std::fclose)> log(std::tmpfile(), &std::fclose);
   REQUIRE(log);
@@ -91,7 +91,7 @@ inline child_result run_isolated_test_process(std::string const& test_name,
           std::move(output)};
 }
 
-inline void require_test_child(child_result const& result)
+inline void require_isolated_test_process(isolated_test_process_result const& result)
 {
   INFO(result.output);
   REQUIRE_FALSE(result.timed_out);

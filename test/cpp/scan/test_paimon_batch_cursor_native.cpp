@@ -244,7 +244,35 @@ void run_quarantine_child(std::string const& scenario)
   auto const name = Catch::getResultCapture().getCurrentTestName();
   sirius::test::child_process_environment environment(
     {{"SIRIUS_PAIMON_QUARANTINE_CHILD", scenario}});
-  sirius::test::require_test_child(sirius::test::run_isolated_test_process(name, environment));
+  sirius::test::require_isolated_test_process(
+    sirius::test::run_isolated_test_process(name, environment));
+}
+
+class held_pool_allocation {
+ public:
+  held_pool_allocation(sirius::op::scan::detail::paimon_admitted_pool& pool, uint64_t size)
+    : pool_(pool), size_(size), data_(pool.Malloc(size))
+  {
+  }
+  ~held_pool_allocation() { pool_.Free(data_, size_); }
+
+ private:
+  sirius::op::scan::detail::paimon_admitted_pool& pool_;
+  uint64_t size_;
+  void* data_;
+};
+
+auto saturate_pool(sirius::op::scan::detail::paimon_admitted_pool& pool, uint64_t bytes)
+{
+  std::vector<std::unique_ptr<held_pool_allocation>> pressure;
+  for (uint64_t size = bytes; size; size /= 2) {
+    try {
+      for (;;)
+        pressure.emplace_back(std::make_unique<held_pool_allocation>(pool, size));
+    } catch (std::bad_alloc const&) {
+    }
+  }
+  return pressure;
 }
 
 void append_ids(ArrowSchema const& schema, ArrowArray const& array, std::vector<int64_t>& actual)
@@ -789,24 +817,7 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
   }
   SECTION("physical exhaustion before the second reader can deliver a batch")
   {
-    struct hold {
-      paimon_admitted_pool& pool;
-      uint64_t size;
-      void* data;
-      hold(paimon_admitted_pool& pool, uint64_t size)
-        : pool(pool), size(size), data(pool.Malloc(size))
-      {
-      }
-      ~hold() { pool.Free(data, size); }
-    };
-    std::vector<std::unique_ptr<hold>> pressure;
-    for (uint64_t size = bytes; size; size /= 2) {
-      try {
-        for (;;)
-          pressure.emplace_back(std::make_unique<hold>(*right_pool, size));
-      } catch (std::bad_alloc const&) {
-      }
-    }
+    auto pressure         = saturate_pool(*right_pool, bytes);
     auto refused          = right_pool->capacity_refusals();
     unsigned publications = 0;
     auto consume          = [&] {
@@ -880,6 +891,125 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
   ledger.retire_unit(second);
   ledger.retire_unit(planning);
   REQUIRE(ledger.tracked_units() == 0);
+}
+
+TEST_CASE("Stock Paimon admitted pools retire on every reader exit",
+          "[paimon_cursor][paimon_native][paimon_admitted_pool][paimon_pool_retirement]")
+{
+  namespace sm = sirius::scan_manager;
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  constexpr uint64_t bytes = 4 << 20;
+  constexpr sm::unit_key read_key{1, 0}, planning_key{1, 1};
+  auto const split = GENERATE(false, true);
+  CAPTURE(split);
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = split ? 2 * bytes : bytes;
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, bytes}}, {}, true},
+                   sm::scan_envelope{{{{}, split ? bytes : 0}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto modules   = std::make_shared<native_fixture>();
+  auto make_pool = [&](sm::unit_key key) {
+    auto permit = ledger.try_acquire_unit(key, bytes);
+    REQUIRE(permit);
+    return paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(bytes), modules);
+  };
+  auto read_pool         = make_pool(read_key);
+  auto planning_pool     = split ? make_pool(planning_key) : nullptr;
+  auto const quarantines = paimon_admitted_pool::quarantined_pools();
+  REQUIRE(ledger.charged_bytes(read_key) == bytes);
+  REQUIRE(ledger.charged_bytes(planning_key) == (split ? bytes : 0));
+
+  auto metadata                                = fixture_metadata();
+  metadata.snapshot_id                         = 2;
+  metadata.options["source.split.target-size"] = "128MB";
+  auto local = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(local.ok());
+  auto filesystem         = std::make_shared<counted_parquet_filesystem>(std::move(local).value());
+  bool refuse_parquet     = false;
+  unsigned io_failures    = 0;
+  filesystem->before_open = [&](std::string const& path) {
+    if (refuse_parquet && path.ends_with(".parquet")) {
+      ++io_failures;
+      return paimon::Status::IOError("admitted retirement I/O witness");
+    }
+    return paimon::Status::OK();
+  };
+  auto cursor =
+    open_paimon_read(metadata, {0}, {modules, read_pool, filesystem, planning_pool}, 1, {});
+  REQUIRE(cursor);
+  std::vector<int64_t> rows;
+  auto consume = [&] {
+    return cursor->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+      REQUIRE(rows.size() < 4);
+      append_ids(schema, array, rows);
+    });
+  };
+
+  SECTION("full drain")
+  {
+    while (consume()) {}
+    std::sort(rows.begin(), rows.end());
+    CHECK(rows == std::vector<int64_t>{1, 1, 2, 3});
+  }
+  SECTION("early close after one batch")
+  {
+    REQUIRE(consume());
+    REQUIRE(rows.size() == 1);
+    REQUIRE(filesystem->live_and_peak().first == 1);
+  }
+  SECTION("allocation refusal with no publication")
+  {
+    auto pressure       = saturate_pool(*read_pool, bytes);
+    auto const refusals = read_pool->capacity_refusals();
+    try {
+      (void)consume();
+      FAIL("stock Paimon must report the pool refusal");
+    } catch (sm::preparation_resource_error const& error) {
+      CHECK(error.bound_exceeded);
+    }
+    CHECK(read_pool->capacity_refusals() > refusals);
+    CHECK(rows.empty());
+  }
+  SECTION("data file I/O failure after a published batch")
+  {
+    REQUIRE(consume());
+    REQUIRE(rows.size() == 1);
+    REQUIRE(filesystem->live_and_peak().first == 1);
+    refuse_parquet      = true;
+    auto const refusals = read_pool->capacity_refusals();
+    for (unsigned i = 0; i < 2; ++i) {
+      try {
+        while (consume()) {}
+        FAIL("a later file I/O error must prevent drain");
+      } catch (sm::preparation_resource_error const& error) {
+        FAIL_CHECK(error.what());
+      } catch (std::runtime_error const& error) {
+        CHECK(std::string_view(error.what()).find("admitted retirement I/O witness") !=
+              std::string_view::npos);
+      }
+      REQUIRE(io_failures == 1);
+      REQUIRE(rows.size() < 4);
+    }
+    CHECK(read_pool->capacity_refusals() == refusals);
+  }
+
+  cursor->close();
+  cursor.reset();
+  CHECK(filesystem->live_and_peak().first == 0);
+  CHECK(read_pool->CurrentUsage() == 0);
+  CHECK(read_pool->invalid_free_requests() == 0);
+  if (planning_pool) {
+    CHECK(planning_pool->CurrentUsage() == 0);
+    CHECK(planning_pool->invalid_free_requests() == 0);
+  }
+  planning_pool.reset();
+  read_pool.reset();
+  CHECK(ledger.charged_bytes(read_key) == 0);
+  CHECK(ledger.charged_bytes(planning_key) == 0);
+  CHECK(provider.seen->allocated_bytes == 0);
+  CHECK(paimon_admitted_pool::quarantined_pools() == quarantines);
 }
 
 TEST_CASE("Paimon admitted pool can shrink an allocation in a saturated arena",
@@ -994,7 +1124,7 @@ TEST_CASE("Paimon admitted quarantine retains the native module lifetime",
   namespace cm             = cucascade::memory;
   constexpr uint64_t bytes = 4 << 20;
   constexpr sm::unit_key key{1, 0};
-  constexpr sm::memory_space_id host{cm::Tier::HOST, 0};
+  sm::memory_space_id const host{cm::Tier::HOST, 0};
   bool const leave_live_block = std::string_view(scenario) == "quarantine";
   cm::host_memory_space_config config;
   config.numa_id              = 0;
