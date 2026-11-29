@@ -1053,9 +1053,8 @@ can be drained. The reader uses SDK I/O independently of Sirius's Parquet caches
 
 An explicit planning filesystem checks stop before dispatching each new directory
 probe, file open, or input data or metadata operation. Stream cleanup can finish
-after stop. When a planning operation is refused, an earlier required filesystem
-failure takes precedence. The stock planning path discards snapshot hint errors
-and input Close errors. The reader continues to check stop at batch boundaries.
+after stop. The stock planning path discards snapshot hint errors and input Close
+errors. The reader continues to check stop at batch boundaries.
 An optional numbered-snapshot input limit rejects an oversized immutable LocalFS
 snapshot before opening its data stream. The accepted path size is checked again
 on the opened handle, before the SDK allocates its input string or calls Read.

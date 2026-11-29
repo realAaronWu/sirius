@@ -2015,11 +2015,14 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
   using sirius::op::scan::open_paimon_read;
   using sirius::op::scan::detail::paimon_admitted_pool;
   namespace sm        = sirius::scan_manager;
-  auto const use_stop = GENERATE(false, true);
+  enum scenario { refusal_only, refusal_then_stop, stop_without_refusal };
+  auto const route    = GENERATE(refusal_only, refusal_then_stop, stop_without_refusal);
   auto const separate = GENERATE(false, true);
-  CAPTURE(use_stop, separate);
-  constexpr uint64_t planning_bytes = 64 << 10;
-  constexpr uint64_t read_bytes     = 4 << 20;
+  CAPTURE(route, separate);
+  bool const use_stop           = route != refusal_only;
+  bool const pressure           = route != stop_without_refusal;
+  uint64_t const planning_bytes = pressure ? 64 << 10 : 4 << 20;
+  constexpr uint64_t read_bytes = 4 << 20;
   constexpr sm::unit_key planning_key{1, 0};
   sm::test::test_reservation_provider provider;
   provider.grant_bytes = planning_bytes + (separate ? read_bytes : 0);
@@ -2053,9 +2056,9 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
   };
   filesystem->on_stream_destroy = [&](std::string const& path) {
     if (is_manifest_list(path) && path.ends_with("-0")) {
-      // The stock Avro input buffer has already been refused at this point.
+      // The stock Avro input buffer has already been attempted at this point.
       refusals_at_base_release = planner->capacity_refusals();
-      if (use_stop && refusals_at_base_release) stop.request_stop();
+      if (use_stop) stop.request_stop();
     }
   };
   auto const quarantined = paimon_admitted_pool::quarantined_pools();
@@ -2074,7 +2077,7 @@ TEST_CASE("Paimon observed planning stop takes priority over a manifest arena re
     CHECK(error.bound_exceeded);
   }
   CHECK(base_opens == 1);
-  CHECK(refusals_at_base_release > 0);
+  CHECK((refusals_at_base_release > 0) == pressure);
   CHECK(delta_opens == (use_stop ? 0 : 1));
   CHECK(planner->CurrentUsage() == 0);
   CHECK(reader->CurrentUsage() == 0);
