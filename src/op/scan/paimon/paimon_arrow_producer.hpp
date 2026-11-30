@@ -17,7 +17,28 @@
 #pragma once
 #include "op/scan/arrow/arrow_input_copy.hpp"
 #include "op/scan/paimon/paimon_batch_cursor.hpp"
+
+#include <optional>
+
 namespace sirius::op::scan {
+// The snapshot's shared owner identifies this producer attempt. Evidence retains
+// only that scalar, so keeping a detached batch does not keep SDK owners alive.
+struct paimon_read_provenance final : prepared_visibility {
+  paimon_read_provenance(std::shared_ptr<int64_t const> snapshot,
+                         scan_manager::unit_key unit,
+                         uint64_t generation,
+                         std::optional<int64_t> rows)
+    : snapshot(std::move(snapshot)), unit(unit), generation(generation), rows(rows)
+  {
+  }
+
+  std::shared_ptr<int64_t const> const snapshot;
+  scan_manager::unit_key const unit;
+  uint64_t const generation;
+  // An engaged value is a detached batch, including a zero-row batch.
+  std::optional<int64_t> const rows;
+};
+
 // The factory owns separately admitted native planning and read resources. It opens
 // on the native lane and must return fields in the bound stable-ID order with plain
 // Arrow layouts and no extension semantics. The producer charges detached data and staging.
@@ -34,6 +55,9 @@ class paimon_arrow_producer final : public arrow_batch_producer {
   arrow_readiness readiness() const noexcept override;
   void bind_wakeup(scan_manager::preparation_wakeup) override;
   arrow_production next(admitted_arrow_input, scan_manager::preparation_stop_token) override;
+  // Inspect on the serialized lane after next() returned EOF and the driver
+  // accepted it. An empty factory result has no planned-reader evidence.
+  std::optional<paimon_read_provenance> normal_eof_provenance() const noexcept;
   void close() override;
   void cancel() noexcept override;
 

@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 struct ArrowArray;
 struct ArrowSchema;
@@ -81,7 +82,8 @@ class paimon_batch_cursor {
   using consumer = std::function<void(ArrowSchema const&, ArrowArray const&)>;
   paimon_batch_cursor(std::unique_ptr<paimon::BatchReader>,
                       std::shared_ptr<void> native_owners,
-                      detail::paimon_pool_probe = {});
+                      detail::paimon_pool_probe               = {},
+                      std::optional<int64_t> planned_snapshot = {});
   ~paimon_batch_cursor();
   paimon_batch_cursor(paimon_batch_cursor const&)            = delete;
   paimon_batch_cursor& operator=(paimon_batch_cursor const&) = delete;
@@ -90,6 +92,7 @@ class paimon_batch_cursor {
   // true is a data batch (including zero rows); false is clean EOF only.
   // Stops cannot interrupt an entered native call; the caller drains it before close.
   bool consume(scan_manager::preparation_stop_token, int64_t max_rows, consumer const&);
+  std::optional<int64_t> planned_snapshot() const noexcept { return planned_snapshot_; }
   // Explicit close reports failures. The destructor is only best-effort cleanup.
   void close();
 
@@ -99,6 +102,7 @@ class paimon_batch_cursor {
   std::shared_ptr<void> native_owners_;
   std::unique_ptr<paimon::BatchReader> reader_;
   detail::paimon_pool_probe pool_probe_;
+  std::optional<int64_t> planned_snapshot_;
   std::exception_ptr failure_;
   phase phase_ = phase::active;
 };

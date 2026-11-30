@@ -106,8 +106,12 @@ void detail::throw_paimon_call_failure(paimon::Status const& status,
 }
 paimon_batch_cursor::paimon_batch_cursor(std::unique_ptr<paimon::BatchReader> reader,
                                          std::shared_ptr<void> owners,
-                                         detail::paimon_pool_probe probe)
-  : native_owners_(std::move(owners)), reader_(std::move(reader)), pool_probe_(probe)
+                                         detail::paimon_pool_probe probe,
+                                         std::optional<int64_t> planned_snapshot)
+  : native_owners_(std::move(owners)),
+    reader_(std::move(reader)),
+    pool_probe_(probe),
+    planned_snapshot_(planned_snapshot)
 {
   if (!reader_ || !native_owners_) {
     close();

@@ -250,7 +250,8 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
     read_probe, [&] { return owners->read->CreateReader(owners->plan->Splits()); });
   try {
     check_stop(stop);
-    return std::make_unique<paimon_batch_cursor>(std::move(reader), owners, read_probe);
+    return std::make_unique<paimon_batch_cursor>(
+      std::move(reader), owners, read_probe, owners->plan->SnapshotId());
   } catch (...) {
     // Covers a stop or cursor-holder allocation failure before ownership transfer.
     if (reader) {
