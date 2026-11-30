@@ -3374,7 +3374,8 @@ TEST_CASE("Paimon publishes the actual snapshot and completes the same attempt",
       last_sequence = batch.sequence();
       if (!snapshot) snapshot = proof->snapshot;
       CHECK(snapshot == proof->snapshot);
-      CHECK_FALSE(snapshot.owner_before(proof->snapshot) || proof->snapshot.owner_before(snapshot));
+      CHECK_FALSE(
+        (snapshot.owner_before(proof->snapshot) || proof->snapshot.owner_before(snapshot)));
       CHECK_FALSE(producer->normal_eof_provenance());
     }
     REQUIRE(rows == 4);
@@ -3382,7 +3383,7 @@ TEST_CASE("Paimon publishes the actual snapshot and completes the same attempt",
     auto end = producer->normal_eof_provenance();
     REQUIRE(end);
     CHECK(end->snapshot == snapshot);
-    CHECK_FALSE(snapshot.owner_before(end->snapshot) || end->snapshot.owner_before(snapshot));
+    CHECK_FALSE((snapshot.owner_before(end->snapshot) || end->snapshot.owner_before(snapshot)));
     CHECK(end->unit == sm::unit_key{program.contract, *last_sequence + 1});
     CHECK(end->generation == program.generation);
     CHECK_FALSE(end->rows);
