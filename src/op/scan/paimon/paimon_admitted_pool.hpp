@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 
@@ -30,13 +31,19 @@ class paimon_admitted_pool final : public paimon::MemoryPool {
       throw std::bad_alloc();
     void* storage = backing.data();
     auto bytes    = static_cast<size_t>(backing.size());
-    auto* object =
-      std::align(alignof(paimon_admitted_pool), sizeof(paimon_admitted_pool), storage, bytes);
-    if (!object) throw std::bad_alloc();
+    if (!std::align(alignof(paimon_admitted_pool), sizeof(paimon_admitted_pool), storage, bytes))
+      throw scan_manager::preparation_resource_error(
+        "Paimon pool backing cannot hold its allocator", true);
     auto* extents = static_cast<std::byte*>(storage) + sizeof(paimon_admitted_pool);
     // Keep external ownership until the placement constructor has finished.
-    auto* pool = ::new (object) paimon_admitted_pool(
-      {extents, bytes - sizeof(paimon_admitted_pool)}, std::move(module_owner));
+    paimon_admitted_pool* pool;
+    try {
+      pool = ::new (storage) paimon_admitted_pool({extents, bytes - sizeof(paimon_admitted_pool)},
+                                                  std::move(module_owner));
+    } catch (std::bad_alloc const&) {
+      throw scan_manager::preparation_resource_error(
+        "Paimon pool backing cannot hold its arena", true, std::current_exception());
+    }
     pool->backing_ = std::move(backing);
     return {pool, destroy};
   }

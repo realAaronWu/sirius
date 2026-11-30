@@ -952,6 +952,91 @@ TEST_CASE("Stock Paimon native readers draw column buffers from retained stateme
   REQUIRE(ledger.tracked_units() == 0);
 }
 
+TEST_CASE("Stock Paimon admits native backing at the exact per-unit byte limit",
+          "[paimon_cursor][paimon_native][paimon_admitted_pool]")
+{
+  namespace sm = sirius::scan_manager;
+  using sirius::op::scan::open_paimon_read;
+  using sirius::op::scan::detail::paimon_admitted_pool;
+  constexpr uint64_t bytes = 4 << 20;
+  constexpr sm::unit_key unit{1, 0};
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = bytes + 1;
+  sm::preparation_ledger ledger(provider);
+  std::array scans{sm::scan_envelope{{{{}, bytes + 1}}, {}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  auto modules         = std::make_shared<native_fixture>();
+  auto metadata        = fixture_metadata();
+  metadata.snapshot_id = 2;
+  std::vector<int64_t> values;
+  auto read = [&](uint64_t request, uint64_t limit) {
+    auto pool = [&] {
+      auto permit = ledger.try_acquire_unit(unit, limit);
+      REQUIRE(permit);
+      return paimon_admitted_pool::create(ledger.allocator(permit).allocate_retained(request),
+                                          modules);
+    }();
+    REQUIRE(ledger.charged_bytes(unit) == request);
+    REQUIRE(provider.seen->allocated_bytes == request);
+    auto cursor = open_paimon_read(metadata, {0}, {modules, std::move(pool), {}}, 1, {});
+    REQUIRE(cursor);
+    auto accept = [&](ArrowSchema const& schema, ArrowArray const& batch) {
+      REQUIRE(batch.length == 1);
+      CHECK(provider.seen->allocated_bytes == request);
+      append_ids(schema, batch, values);
+    };
+    while (cursor->consume({}, 1, accept)) {}
+    std::sort(values.begin(), values.end());
+  };
+  auto check_retired = [&] {
+    CHECK(provider.seen->allocated_bytes == 0);
+    CHECK(ledger.permits_in_flight() == 0);
+    CHECK(ledger.charged_bytes(unit) == 0);
+    ledger.retire_unit(unit);
+    CHECK(ledger.tracked_units() == 0);
+  };
+
+  SECTION("one byte short refuses before requesting physical backing")
+  {
+    try {
+      read(bytes, bytes - 1);
+      FAIL("insufficient per-unit budget unexpectedly opened a reader");
+    } catch (sm::preparation_resource_error const& error) {
+      CHECK(error.bound_exceeded);
+    }
+    CHECK(ledger.bound_exceeded() == 1);
+    CHECK(provider.seen->allocations == 0);
+    CHECK(values.empty());
+    check_retired();
+  }
+  SECTION("backing too small to construct the pool is a resource refusal")
+  {
+    auto const request = GENERATE(uint64_t{1}, uint64_t{sizeof(paimon_admitted_pool)});
+    try {
+      read(request, request);
+      FAIL("undersized native pool unexpectedly opened a reader");
+    } catch (sm::preparation_resource_error const& error) {
+      CHECK(error.bound_exceeded);
+    }
+    CHECK(provider.seen->allocations == 1);
+    CHECK(values.empty());
+    check_retired();
+  }
+  SECTION("one spare byte does not become a physical allocation")
+  {
+    read(bytes, bytes + 1);
+    CHECK(provider.seen->allocations == 1);
+    CHECK(values == std::vector<int64_t>{1, 1, 2, 3});
+    check_retired();
+    values.clear();
+  }
+
+  // After either rejection, a fresh unit can read the same retained snapshot.
+  read(bytes, bytes);
+  CHECK(values == std::vector<int64_t>{1, 1, 2, 3});
+  check_retired();
+}
+
 TEST_CASE("Stock Paimon admitted pools retire on every reader exit",
           "[paimon_cursor][paimon_native][paimon_admitted_pool][paimon_pool_retirement]")
 {
