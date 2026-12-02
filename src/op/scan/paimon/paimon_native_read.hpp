@@ -32,10 +32,15 @@ struct paimon_native_environment {
   std::shared_ptr<void> modules;
   std::shared_ptr<paimon::MemoryPool> pool;
   std::shared_ptr<paimon::FileSystem> filesystem;
+  // Optional separate ScanContext pool. If absent, both phases use pool.
+  std::shared_ptr<paimon::MemoryPool> planning_pool{};
 };
 
 // Run on the serialized native lane, after provider authentication and resource admission.
-// pool bounds only allocations routed through it; this function establishes no all-native quota.
+// Each pool bounds only allocations routed through it. Use independently admitted pools to
+// account for planning and read allocations separately while the plan remains live.
+// An admitted pool is exclusive to this serialized worker's native calls while in use.
+// Each admitted pool must hold the same SDK module owner as this environment.
 // An explicit filesystem is shared by planning and reading. No Sirius Parquet cache
 // identity or background prefetch is shared. Native owners outlive reader/root cleanup.
 // Null means validated empty-at-bind or a genuinely empty retained plan, never an SDK error.

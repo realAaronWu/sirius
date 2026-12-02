@@ -17,15 +17,23 @@ GROUPS = {
             "Paimon cursor reads retained snapshot from real append files",
             "Paimon native rejects unsupported selectors before filesystem I/O",
             "Paimon native retires the supplied filesystem before its last module owner",
+            "Paimon admitted pool preserves backing for an outstanding SDK block",
+            "Paimon admitted quarantine retains the native module lifetime",
+            "Stock Paimon admitted pools retire on every reader exit",
+            "Stock Paimon plan classifies a translated Avro arena refusal",
+            "Stock Paimon retains the selected manifest error despite a sibling arena refusal",
         },
     ),
     "worker": (
         "[paimon_kind_profile],[paimon_worker_open_stop],[paimon_cancel_origin],"
-        "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain]",
-        9,
+        "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain],"
+        "[paimon_attempt_provenance]",
+        11,
         {
             "Paimon independent cancellations survive a coordinator normal stop",
             "Paimon honors an already stopped token on first producer entry",
+            "Paimon publishes the actual snapshot and completes the same attempt",
+            "Paimon records normal EOF separately from zero rows and failures",
         },
     ),
     "gpu": (

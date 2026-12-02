@@ -2893,6 +2893,7 @@ struct native_read_script {
   sm::preparation_stop_token stop;
   std::thread::id owner, close_owner;
   std::atomic<unsigned> reads{0}, closes{0};
+  bool close_failure               = false;
   bool reads_on_owner              = true;
   unsigned roots_released_at_close = 0;
 };
@@ -2935,6 +2936,7 @@ class native_kind_reader final : public ::paimon::BatchReader {
     for (auto const& batch : script_->batches)
       script_->roots_released_at_close += batch->releases;
     ++script_->closes;
+    if (script_->close_failure) throw std::runtime_error("native close failure");
   }
   std::shared_ptr<::paimon::Metrics> GetReaderMetrics() const override { return {}; }
 
@@ -3334,6 +3336,131 @@ TEST_CASE("Paimon worker distinguishes a live zero-row batch from EOF", "[paimon
   CHECK(run.connector->is_closed());
   CHECK(std::holds_alternative<sm::preparation_exhausted>(h.driver->try_claim_split({})));
   check_native_retirement(*script, empty ? 1 : 3, empty ? 0 : 4);
+  check_native_ledger(h);
+}
+
+TEST_CASE("Paimon publishes the actual snapshot and completes the same attempt",
+          "[paimon_attempt_provenance]")
+{
+  auto modules         = std::make_shared<sirius::test::paimon::native_fixture>();
+  auto metadata        = sirius::test::paimon::fixture_metadata();
+  metadata.snapshot_id = 2;
+  materialization_program program{701, 4, {cudf::data_type{cudf::type_id::INT64}}, 0, false};
+  program.input_types = program.output_types;
+  auto open           = [metadata, modules](int64_t max_rows, sm::preparation_stop_token stop) {
+    return open_paimon_read(metadata, {0}, {modules, modules->pool, {}}, max_rows, stop);
+  };
+  std::shared_ptr<int64_t const> first_attempt;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto producer =
+      std::make_shared<paimon_arrow_producer>(program, arrow_copy_limits{1, 8192, 8192}, open);
+    harness h(producer, program, false);
+    std::shared_ptr<int64_t const> snapshot;
+    std::optional<uint64_t> last_sequence;
+    int64_t rows = 0;
+    while (auto result = h.next()) {
+      auto const& batch = dynamic_cast<owned_arrow_scan_info const&>(*result);
+      REQUIRE(batch.dependencies().size() == 1);
+      auto proof =
+        std::dynamic_pointer_cast<paimon_read_provenance const>(batch.dependencies()[0].visibility);
+      REQUIRE(proof);
+      REQUIRE(proof->snapshot);
+      CHECK(*proof->snapshot == 2);
+      CHECK(proof->generation == program.generation);
+      CHECK(proof->unit == sm::unit_key{program.contract, batch.sequence()});
+      REQUIRE(proof->rows == 1);
+      CHECK(*proof->rows == batch.batch()->row_count());
+      rows += *proof->rows;
+      last_sequence = batch.sequence();
+      if (!snapshot) snapshot = proof->snapshot;
+      CHECK(snapshot == proof->snapshot);
+      CHECK_FALSE(
+        (snapshot.owner_before(proof->snapshot) || proof->snapshot.owner_before(snapshot)));
+      CHECK_FALSE(producer->normal_eof_provenance());
+    }
+    REQUIRE(rows == 4);
+    REQUIRE(last_sequence);
+    auto end = producer->normal_eof_provenance();
+    REQUIRE(end);
+    CHECK(end->snapshot == snapshot);
+    CHECK_FALSE((snapshot.owner_before(end->snapshot) || end->snapshot.owner_before(snapshot)));
+    CHECK(end->unit == sm::unit_key{program.contract, *last_sequence + 1});
+    CHECK(end->generation == program.generation);
+    CHECK_FALSE(end->rows);
+    if (attempt == 0)
+      first_attempt = snapshot;
+    else
+      CHECK((first_attempt.owner_before(snapshot) || snapshot.owner_before(first_attempt)));
+    check_native_ledger(h);
+  }
+}
+
+TEST_CASE("Paimon records normal EOF separately from zero rows and failures",
+          "[paimon_attempt_provenance]")
+{
+  enum outcome { normal_eof, read_error, token_stop, sdk_cancel, close_error };
+  auto const mode = GENERATE(normal_eof, read_error, token_stop, sdk_cancel, close_error);
+  CAPTURE(mode);
+  auto script = std::make_shared<native_read_script>();
+  auto zero   = std::make_shared<native_kind_tree>(-1, 0);
+  script->batches.push_back(zero);
+  auto program  = integer_program();
+  auto producer = std::make_shared<paimon_arrow_producer>(
+    program, arrow_copy_limits{3, 8192, 8192}, [script](int64_t, sm::preparation_stop_token) {
+      return std::make_unique<paimon_batch_cursor>(std::make_unique<native_kind_reader>(script),
+                                                   script,
+                                                   sirius::op::scan::detail::paimon_pool_probe{},
+                                                   2);
+    });
+  harness h(producer, program, false);
+  std::stop_source stop;
+  auto token = sm::preparation_stop_token{stop.get_token()};
+  std::shared_ptr<paimon_read_provenance const> batch_proof;
+  {
+    auto result = h.next(token);
+    REQUIRE(result);
+    auto const& batch = dynamic_cast<owned_arrow_scan_info const&>(*result);
+    REQUIRE(batch.dependencies().size() == 1);
+    batch_proof =
+      std::dynamic_pointer_cast<paimon_read_provenance const>(batch.dependencies()[0].visibility);
+    REQUIRE(batch_proof);
+    CHECK(batch_proof->rows == 0);
+    CHECK(batch.batch()->row_count() == 0);
+    CHECK_FALSE(producer->normal_eof_provenance());
+  }
+  if (mode == read_error)
+    script->read_failure = ::paimon::Status::IOError("same attempt read failed");
+  if (mode == sdk_cancel)
+    script->read_failure = ::paimon::Status::Cancelled("same attempt SDK cancelled");
+  if (mode == token_stop) script->before_next = [&] { stop.request_stop(); };
+  if (mode == close_error) script->close_failure = true;
+  if (mode == normal_eof) {
+    CHECK_FALSE(h.next(token));
+    auto end = producer->normal_eof_provenance();
+    REQUIRE(end);
+    CHECK(end->snapshot == batch_proof->snapshot);
+    CHECK(end->unit == sm::unit_key{program.contract, batch_proof->unit.unit_id + 1});
+    CHECK_FALSE(end->rows);
+  } else {
+    auto error = capture_rejection([&] { (void)h.next(token); });
+    REQUIRE(error);
+    try {
+      std::rethrow_exception(error);
+    } catch (std::system_error const& failure) {
+      REQUIRE(mode == token_stop);
+      CHECK(failure.code() == std::errc::operation_canceled);
+    } catch (std::exception const& failure) {
+      REQUIRE(mode != token_stop);
+      auto const expected = mode == sdk_cancel   ? "same attempt SDK cancelled"
+                            : mode == read_error ? "same attempt read failed"
+                                                 : "native close failure";
+      CHECK(std::string_view(failure.what()).find(expected) != std::string_view::npos);
+    }
+    CHECK_FALSE(producer->normal_eof_provenance());
+  }
+  producer->close();
+  CHECK(script->closes == 1);
+  CHECK(zero->releases == 2);
   check_native_ledger(h);
 }
 

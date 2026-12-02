@@ -1089,6 +1089,37 @@ can be drained. The reader uses SDK I/O independently of Sirius's Parquet caches
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
 
+The admitted SDK pool uses retained host backing supplied by the caller.
+Planning and reading can use separate retained allocations so the plan's
+pool charge survives alongside the reader's. The pool bounds only allocations
+routed through it. Production admission still needs independently derived
+planning and reader block sizes for each supported profile, along with bounds
+for SDK work outside the pools. A growing reallocation retains the old and
+new extents during the copy. Size each arena for both extents and all other
+live allocations, including arena metadata, alignment slack, and fragmentation.
+For a doubling growth step the two extents alone use about 1.5 times the
+new payload size.
+
+A pool retired with live allocations or an invalid free retains the entire
+statement HOST reservation, including the credits for other pools and work in
+that statement. It keeps the SiriusContext that owns the reservation manager
+and the SDK module pin alive for the lifetime of the process. Late frees remain
+valid. Publishing the first quarantine disables new pool creation and native
+read opens that supply an admitted planning or read pool, with the diagnostic
+reason `paimon_pool_quarantined`. Calls that have already passed admission may
+finish, and their pools can also be quarantined if they retire unsafely. In
+particular, several already-admitted statements can retain their grants in a
+race. Keep the Sirius image resident for the lifetime of the process on this
+opt-in route.
+
+The pinned SDK can wrap an arena exception as an invalid status. The adapter
+requires the arena's diagnostic on the selected error and a matching refusal
+from that call to classify it. An out-of-memory status without that provenance
+keeps its ordinary resource classification. This attribution determines the
+resource or other telemetry and the diagnostic reason. The bound-exceeded flag
+is diagnostic. Replay eligibility is determined by the source policy, read-only
+check, and replay admission.
+
 ## Key Files
 
 | File | Purpose |

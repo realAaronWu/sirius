@@ -99,7 +99,9 @@ struct paimon_arrow_producer::impl {
   mutable std::mutex cancel_mutex;
   std::optional<std::stop_token> attempt_stop;
   std::atomic<bool> cancelled{false};
-  bool opened = false, eof = false, closed = false;
+  std::shared_ptr<int64_t const> snapshot;
+  std::optional<sm::unit_key> eof_unit;
+  bool opened = false, closed = false;
 
   void bind_stop(std::stop_token stop)
   {
@@ -170,15 +172,17 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
   impl_->bind_stop(stop.token());
   try {
     impl_->check_stop(stop);
-    if (impl_->eof) return arrow_end_of_stream{};
+    if (impl_->eof_unit) return arrow_end_of_stream{};
     if (!impl_->opened) {
       impl_->opened = true;
       impl_->cursor = impl_->open(impl_->bounds.max_rows, stop);
       impl_->check_stop(stop);
       if (!impl_->cursor) {
-        impl_->eof = true;
+        impl_->eof_unit = admitted.key;
         return arrow_end_of_stream{};
       }
+      if (auto selected = impl_->cursor->planned_snapshot())
+        impl_->snapshot = std::make_shared<int64_t const>(*selected);
     }
     std::shared_ptr<owned_arrow_batch> output;
     bool data = impl_->cursor->consume(
@@ -188,10 +192,14 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
       });
     impl_->check_stop(stop);
     if (!data) {
-      impl_->eof = true;
+      impl_->eof_unit = admitted.key;
       return arrow_end_of_stream{};
     }
-    return produced_arrow_input{std::move(output), {}};
+    std::shared_ptr<prepared_visibility const> provenance;
+    if (impl_->snapshot)
+      provenance = std::make_shared<paimon_read_provenance const>(
+        impl_->snapshot, admitted.key, impl_->program.generation, output->row_count());
+    return produced_arrow_input{std::move(output), std::move(provenance)};
   } catch (std::system_error const& error) {
     impl_->failure = std::current_exception();
     // A cursor or factory can observe the token after an explicit cancellation
@@ -204,6 +212,12 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
     impl_->failure = std::current_exception();
     throw;
   }
+}
+std::optional<paimon_read_provenance> paimon_arrow_producer::normal_eof_provenance() const noexcept
+{
+  if (!impl_->snapshot || !impl_->eof_unit) return std::nullopt;
+  return paimon_read_provenance{
+    impl_->snapshot, *impl_->eof_unit, impl_->program.generation, std::nullopt};
 }
 void paimon_arrow_producer::close()
 {
