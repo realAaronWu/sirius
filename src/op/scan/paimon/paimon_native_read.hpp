@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace paimon {
@@ -34,14 +35,28 @@ struct paimon_native_environment {
   std::shared_ptr<paimon::FileSystem> filesystem;
 };
 
+struct paimon_native_controls {
+  // Optional logical byte cap for a bound numbered snapshot. Requires an explicit,
+  // seekable filesystem and has been verified on LocalFS. Oversized immutable
+  // LocalFS snapshots are refused at the path metadata check, before Open.
+  // For an accepted estimate, the handle's size is checked before any SDK Read.
+  // Stream measurement can buffer internally if the path was replaced. SDK
+  // string allocation, DOM, schema/hints and other planning memory are separate.
+  std::optional<uint64_t> max_snapshot_bytes;
+};
+
 // Run on the serialized native lane, after provider authentication and resource admission.
 // pool bounds only allocations routed through it; this function establishes no all-native quota.
 // An explicit filesystem is shared by planning and reading. No Sirius Parquet cache
 // identity or background prefetch is shared. Native owners outlive reader/root cleanup.
+// Accepted planning operations may finish before stop is observed. Read setup and data reads
+// use the original filesystem and observe stop around SDK calls (at batch boundaries).
+// A missing cap observation is checked after planning and refuses publication.
 // Null means validated empty-at-bind or a genuinely empty retained plan, never an SDK error.
 std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const&,
                                                       std::vector<int32_t> const& stable_field_ids,
                                                       paimon_native_environment,
                                                       int64_t max_batch_rows,
-                                                      scan_manager::preparation_stop_token);
+                                                      scan_manager::preparation_stop_token,
+                                                      paimon_native_controls const& = {});
 }  // namespace sirius::op::scan

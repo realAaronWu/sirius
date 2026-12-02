@@ -39,11 +39,14 @@ repos:
       - id: destroyed-symlinks
       - id: detect-private-key
       - id: end-of-file-fixer
+        # Stock Paimon writes these fixture files without a final newline.
+        # A newline in LATEST changes the SDK's numeric hint parsing.
         exclude: |
           (?x)^(
             ^python/cudf/cudf/tests/data/vocab.txt|
             .*version-hint\.text$|
-            ^test/cpp/integration/data/iceberg_conformance/.*\.json$
+            ^test/cpp/integration/data/iceberg_conformance/.*\.json$|
+            ^test/cpp/integration/data/paimon_planning/append_many_manifests/(schema/schema-0|snapshot/(LATEST|snapshot-[1-4]))$
           )
       - id: mixed-line-ending
       - id: pretty-format-json
