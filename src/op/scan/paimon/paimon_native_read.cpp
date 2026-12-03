@@ -17,6 +17,8 @@
 #include "op/scan/paimon/paimon_native_read.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "op/scan/paimon/paimon_admitted_pool.hpp"
+#include "transparent/replay_admission.hpp"
 #include "yyjson.hpp"
 
 #include <paimon/catalog/identifier.h>
@@ -33,10 +35,13 @@
 
 #include <filesystem>
 #include <functional>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace sirius::op::scan {
@@ -46,11 +51,18 @@ void check_stop(scan_manager::preparation_stop_token stop)
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
 }
-template <class T>
-T checked(paimon::Result<T>&& result)
+detail::paimon_pool_probe probe_pool(paimon::MemoryPool const& pool,
+                                     std::shared_ptr<void> const& modules)
 {
-  if (!result.ok()) detail::throw_paimon_status(result.status());
-  return std::move(result).value();
+  auto const* admitted = dynamic_cast<detail::paimon_admitted_pool const*>(&pool);
+  if (!admitted) return {};
+  if (!admitted->pins_modules(modules))
+    throw std::invalid_argument("Paimon admitted pool and reader module pins differ");
+  return {admitted, [](void const* opaque) -> detail::paimon_pool_failures {
+            auto counts =
+              static_cast<detail::paimon_admitted_pool const*>(opaque)->failure_counts();
+            return {counts.capacity, counts.invalid_allocations, counts.invalid_reallocations};
+          }};
 }
 class inline_executor final : public paimon::Executor {
  public:
@@ -140,6 +152,221 @@ void check_data_table_path(std::string_view path)
     throw std::invalid_argument("Paimon native read requires an ordinary main-branch table");
 }
 
+class planning_io_state {
+ public:
+  planning_io_state(std::shared_ptr<void> modules,
+                    std::shared_ptr<paimon::FileSystem> filesystem,
+                    scan_manager::preparation_stop_token stop)
+    : modules_(std::move(modules)), filesystem(std::move(filesystem)), stop_(std::move(stop))
+  {
+  }
+
+  paimon::Status before_io()
+  {
+    if (!stop_.stop_requested()) return paimon::Status::OK();
+    std::lock_guard lock(mutex_);
+    refused_ = true;
+    return paimon::Status::Cancelled("Paimon planning stopped");
+  }
+
+  void observe(paimon::Status const& status)
+  {
+    if (status.ok()) return;
+    std::lock_guard lock(mutex_);
+    if (!refused_ && !earlier_failure_) earlier_failure_ = status;
+  }
+
+  template <class Work>
+  auto run(Work&& work, bool record_failure = true) -> std::invoke_result_t<Work>
+  {
+    auto permit = before_io();
+    if (!permit.ok()) return permit;
+    auto result = work();
+    if (!record_failure) return result;
+    if constexpr (std::is_same_v<decltype(result), paimon::Status>) {
+      observe(result);
+    } else if (!result.ok()) {
+      observe(result.status());
+    }
+    return result;
+  }
+
+  // Called only at the settled SDK boundary. The recorded order under mutex is
+  // the causal witness, even when SDK layers replace or swallow a refusal status.
+  void check_io_refusal() const
+  {
+    std::lock_guard lock(mutex_);
+    if (refused_) {
+      if (earlier_failure_) detail::throw_paimon_status(*earlier_failure_);
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    }
+  }
+
+ private:
+  // An open stream or its completion can retain this state past the FS wrapper.
+  // Destroy the SDK filesystem before releasing the module pin.
+  std::shared_ptr<void> modules_;
+
+ public:
+  std::shared_ptr<paimon::FileSystem> const filesystem;
+
+ private:
+  scan_manager::preparation_stop_token stop_;
+  mutable std::mutex mutex_;
+  bool refused_ = false;
+  std::optional<paimon::Status> earlier_failure_;
+};
+
+class planning_input_stream final : public paimon::InputStream {
+ public:
+  planning_input_stream(std::unique_ptr<paimon::InputStream> input,
+                        std::shared_ptr<planning_io_state> state,
+                        bool record_failure)
+    : state_(std::move(state)), input_(std::move(input)), record_failure_(record_failure)
+  {
+  }
+
+  paimon::Status Close() override
+  {
+    // The pinned SDK discards input Close status in ReadFile. Avro retires its
+    // input through destruction. Always allow close so stop can drain the stream.
+    return input_->Close();
+  }
+  paimon::Result<int64_t> Length() const override
+  {
+    return state_->run([&] { return input_->Length(); }, record_failure_);
+  }
+  paimon::Result<int64_t> GetPos() const override
+  {
+    return state_->run([&] { return input_->GetPos(); }, record_failure_);
+  }
+  paimon::Result<std::string> GetUri() const override
+  {
+    return state_->run([&] { return input_->GetUri(); }, record_failure_);
+  }
+  paimon::Status Seek(int64_t offset, paimon::SeekOrigin origin) override
+  {
+    return state_->run([&] { return input_->Seek(offset, origin); }, record_failure_);
+  }
+  paimon::Result<int64_t> Read(char* buffer, int64_t size) override
+  {
+    return state_->run([&] { return input_->Read(buffer, size); }, record_failure_);
+  }
+  paimon::Result<int64_t> Read(char* buffer, int64_t size, int64_t offset) override
+  {
+    return state_->run([&] { return input_->Read(buffer, size, offset); }, record_failure_);
+  }
+  void ReadAsync(char* buffer,
+                 int64_t size,
+                 int64_t offset,
+                 std::function<void(paimon::Status)>&& callback) override
+  {
+    auto permit = state_->before_io();
+    if (!permit.ok()) {
+      callback(std::move(permit));
+      return;
+    }
+    input_->ReadAsync(buffer,
+                      size,
+                      offset,
+                      [state          = state_,
+                       record_failure = record_failure_,
+                       callback       = std::move(callback)](paimon::Status status) {
+                        if (record_failure) state->observe(status);
+                        callback(std::move(status));
+                      });
+  }
+
+ private:
+  std::shared_ptr<planning_io_state> state_;
+  std::unique_ptr<paimon::InputStream> input_;
+  bool record_failure_;
+};
+
+class planning_filesystem final : public paimon::FileSystem {
+ public:
+  planning_filesystem(std::shared_ptr<planning_io_state> state, std::filesystem::path snapshot_dir)
+    : state_(std::move(state)), snapshot_dir_(std::move(snapshot_dir))
+  {
+  }
+
+  paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& path) const override
+  {
+    return open(path, [&] { return state_->filesystem->Open(path); });
+  }
+  paimon::Result<std::unique_ptr<paimon::InputStream>> Open(
+    paimon::FileStatus const& file) const override
+  {
+    return open(file.GetPath(), [&] { return state_->filesystem->Open(file); });
+  }
+  paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& path) const override
+  {
+    return state_->run([&] { return state_->filesystem->GetFileStatus(path); });
+  }
+  paimon::Status ListDir(std::string const& path,
+                         std::vector<paimon::BasicFileStatus>* files) const override
+  {
+    return state_->run([&] { return state_->filesystem->ListDir(path, files); });
+  }
+  paimon::Status ListFileStatus(std::string const& path,
+                                std::vector<paimon::FileStatus>* files) const override
+  {
+    return state_->run([&] { return state_->filesystem->ListFileStatus(path, files); });
+  }
+  paimon::Result<bool> Exists(std::string const& path) const override
+  {
+    return state_->run([&] { return state_->filesystem->Exists(path); });
+  }
+  paimon::Result<std::unique_ptr<paimon::OutputStream>> Create(std::string const&,
+                                                               bool) const override
+  {
+    return read_only();
+  }
+  paimon::Status Mkdirs(std::string const&) const override { return read_only(); }
+  paimon::Status Rename(std::string const&, std::string const&) const override
+  {
+    return read_only();
+  }
+  paimon::Status Delete(std::string const&, bool) const override { return read_only(); }
+
+  void check_control() const { state_->check_io_refusal(); }
+
+ private:
+  bool is_hint(std::string const& path) const
+  {
+    // SnapshotManager::ReadHint retries and discards any ReadFile error before
+    // falling back to listing. Admission still applies to these operations.
+    std::filesystem::path const file(path);
+    return (file.filename() == "EARLIEST" || file.filename() == "LATEST") &&
+           file.parent_path() == snapshot_dir_;
+  }
+
+  template <class Operation>
+  paimon::Result<std::unique_ptr<paimon::InputStream>> open(std::string const& path,
+                                                            Operation&& next) const
+  {
+    bool const record_failure = !is_hint(path);
+    auto opened               = state_->run(std::forward<Operation>(next), record_failure);
+    if (!opened.ok()) return opened.status();
+    auto stream = std::move(opened).value();
+    if (!stream) {
+      auto status = paimon::Status::IOError("Paimon returned an empty input stream");
+      if (record_failure) state_->observe(status);
+      return status;
+    }
+    return std::unique_ptr<paimon::InputStream>(
+      std::make_unique<planning_input_stream>(std::move(stream), state_, record_failure));
+  }
+
+  static paimon::Status read_only()
+  {
+    return paimon::Status::NotImplemented("planning filesystem is read-only");
+  }
+
+  std::shared_ptr<planning_io_state> state_;
+  std::filesystem::path snapshot_dir_;
+};
+
 struct read_owners {
   paimon_native_environment environment;
   std::shared_ptr<paimon::Executor> executor;
@@ -159,6 +386,8 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
       metadata.branch != "main" || metadata.path.empty() || metadata.schema_json.empty() ||
       metadata.schema_id < 0 || (metadata.snapshot_id && *metadata.snapshot_id <= 0))
     throw std::invalid_argument("Paimon read requires retained main metadata, owners and limits");
+  auto const pool_probe = probe_pool(*environment.pool, environment.modules);
+  if (pool_probe.pool) detail::paimon_admitted_pool::check_admission();
   std::set<int32_t> unique;
   for (auto id : ids)
     if (id < 0 || !unique.insert(id).second)
@@ -188,43 +417,71 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
   owners->environment                           = std::move(environment);
   owners->executor                              = std::make_shared<inline_executor>();
   auto const& filesystem                        = owners->environment.filesystem;
+  std::optional<int64_t> planned_snapshot;
   if (metadata.snapshot_id) {
     paimon::ScanContextBuilder scan(metadata.path);
-    if (filesystem) scan.WithFileSystem(filesystem);
-    owners->scan =
-      checked(paimon::TableScan::Create(checked(scan.SetOptions(options)
-                                                  .SetTableSchema(metadata.schema_json)
-                                                  .WithMemoryPool(owners->environment.pool)
-                                                  .WithExecutor(owners->executor)
-                                                  .Finish())));
-    owners->plan = checked(owners->scan->CreatePlan());
-    if (owners->plan->SnapshotId() != metadata.snapshot_id)
+    std::shared_ptr<planning_filesystem> planning_fs;
+    if (filesystem) {
+      auto planning_state =
+        std::make_shared<planning_io_state>(owners->environment.modules, filesystem, stop);
+      planning_fs = std::make_shared<planning_filesystem>(
+        std::move(planning_state), std::filesystem::path(metadata.path) / "snapshot");
+      scan.WithFileSystem(planning_fs);
+    }
+    auto context = detail::checked_paimon_call(pool_probe, [&] {
+      return scan.SetOptions(options)
+        .SetTableSchema(metadata.schema_json)
+        .WithMemoryPool(owners->environment.pool)
+        .WithExecutor(owners->executor)
+        .Finish();
+    });
+    owners->scan = detail::checked_paimon_call(pool_probe, [&] {
+      auto scanner = paimon::TableScan::Create(std::move(context));
+      if (planning_fs) planning_fs->check_control();
+      return scanner;
+    });
+    owners->plan = detail::checked_paimon_call(
+      pool_probe,
+      [&] {
+        auto plan = owners->scan->CreatePlan();
+        if (planning_fs) planning_fs->check_control();
+        return plan;
+      },
+      detail::paimon_status_encoding::allocation_may_be_invalid);
+    planned_snapshot = owners->plan->SnapshotId();
+    if (planned_snapshot != metadata.snapshot_id)
       throw std::runtime_error("Paimon plan changed the retained snapshot");
   }
   check_stop(stop);
   paimon::ReadContextBuilder read(metadata.path);
   if (filesystem) read.WithFileSystem(filesystem);
-  owners->read =
-    checked(paimon::TableRead::Create(checked(read.WithBranch(metadata.branch)
-                                                .SetTableSchema(metadata.schema_json)
-                                                .SetOptions(options)
-                                                .SetReadFieldIds(ids)
-                                                .WithMemoryPool(owners->environment.pool)
-                                                .WithExecutor(owners->executor)
-                                                .EnablePrefetch(false)
-                                                .EnableMultiThreadRowToBatch(false)
-                                                .EnableLateMaterializing(false)
-                                                .SetReadAheadCacheEnabled(false)
-                                                .EnablePredicateFilter(false)
-                                                .Finish())));
+  auto context = detail::checked_paimon_call(pool_probe, [&] {
+    return read.WithBranch(metadata.branch)
+      .SetTableSchema(metadata.schema_json)
+      .SetOptions(options)
+      .SetReadFieldIds(ids)
+      .WithMemoryPool(owners->environment.pool)
+      .WithExecutor(owners->executor)
+      .EnablePrefetch(false)
+      .EnableMultiThreadRowToBatch(false)
+      .EnableLateMaterializing(false)
+      .SetReadAheadCacheEnabled(false)
+      .EnablePredicateFilter(false)
+      .Finish();
+  });
+  owners->read = detail::checked_paimon_call(
+    pool_probe, [&] { return paimon::TableRead::Create(std::move(context)); });
   check_stop(stop);
   // Initializing the retained schema and projection is required even for empty-at-bind.
   // Never plan "latest" for a null snapshot; later commits cannot make it nonempty.
-  if (!metadata.snapshot_id || owners->plan->Splits().empty()) return {};
-  auto reader = checked(owners->read->CreateReader(owners->plan->Splits()));
+  if (!planned_snapshot || owners->plan->Splits().empty())
+    return std::make_unique<paimon_batch_cursor>(planned_snapshot);
+  auto reader = detail::checked_paimon_call(
+    pool_probe, [&] { return owners->read->CreateReader(owners->plan->Splits()); });
   try {
     check_stop(stop);
-    return std::make_unique<paimon_batch_cursor>(std::move(reader), owners);
+    return std::make_unique<paimon_batch_cursor>(
+      std::move(reader), owners, pool_probe, planned_snapshot);
   } catch (...) {
     // Covers a stop or cursor-holder allocation failure before ownership transfer.
     if (reader) {

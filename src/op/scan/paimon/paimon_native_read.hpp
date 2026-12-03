@@ -35,10 +35,15 @@ struct paimon_native_environment {
 };
 
 // Run on the serialized native lane, after provider authentication and resource admission.
-// pool bounds only allocations routed through it; this function establishes no all-native quota.
-// An explicit filesystem is shared by planning and reading. No Sirius Parquet cache
-// identity or background prefetch is shared. Native owners outlive reader/root cleanup.
-// Null means validated empty-at-bind or a genuinely empty retained plan, never an SDK error.
+// The shared pool bounds allocations routed through it and retains its module owner.
+// It is exclusive to this serialized reader while in use.
+// An explicit filesystem is shared by planning and reading. Only that route checks stop
+// at planning I/O boundaries and preserves a prior I/O failure. With the SDK-selected
+// default filesystem, stops are observed around native calls. Entered work can finish.
+// Read setup and data reads use the unwrapped filesystem and stop at batch boundaries.
+// No Sirius Parquet cache identity or background prefetch is shared. Native owners
+// outlive reader/root cleanup.
+// Validated empty-at-bind and empty verified plans return a cursor without a reader.
 std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const&,
                                                       std::vector<int32_t> const& stable_field_ids,
                                                       paimon_native_environment,

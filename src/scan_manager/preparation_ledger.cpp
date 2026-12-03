@@ -21,10 +21,16 @@
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdio>
 #include <limits>
 #include <map>
+#include <system_error>
 
 namespace sirius::scan_manager {
 namespace {
@@ -179,6 +185,21 @@ struct permit_state {
 };
 namespace {
 struct allocation_owner {
+  allocation_owner(std::shared_ptr<ledger_state> ledger,
+                   std::shared_ptr<permit_state> permit,
+                   unit_key key,
+                   uint64_t charge,
+                   bool retained,
+                   std::shared_ptr<void> backing = {}) noexcept
+    : ledger(std::move(ledger)),
+      permit(std::move(permit)),
+      key(key),
+      charge(charge),
+      retained(retained),
+      backing(std::move(backing))
+  {
+  }
+
   std::shared_ptr<ledger_state> ledger;
   std::shared_ptr<permit_state> permit;  // Only temporary buffers keep the memory permit alive.
   unit_key key;
@@ -195,6 +216,23 @@ struct allocation_owner {
       erase_retired(*ledger, key);
     } else
       permit->temporary -= charge;
+  }
+};
+
+struct pageable_allocation_owner {
+  const size_t length;
+  void* address = MAP_FAILED;
+  std::optional<allocation_owner> account{};
+
+  static void release(pageable_allocation_owner* mapping) noexcept
+  {
+    if (mapping->address != MAP_FAILED && ::munmap(mapping->address, mapping->length) != 0) {
+      // Keep both the mapping and the charged grant if the OS refuses to unmap it.
+      std::fputs("Sirius could not unmap retained pageable storage; keeping its HOST charge\n",
+                 stderr);
+      return;
+    }
+    delete mapping;
   }
 };
 }  // namespace
@@ -392,6 +430,10 @@ charged_block charging_allocator::allocate_retained(uint64_t bytes)
 {
   return allocate_impl<charged_block>(bytes, true);
 }
+charged_block charging_allocator::allocate_retained_pageable(uint64_t bytes)
+{
+  return allocate_impl<charged_block, true>(bytes, true);
+}
 charged_blocks charging_allocator::allocate_blocks(uint64_t bytes)
 {
   return allocate_impl<charged_blocks>(bytes, false);
@@ -423,13 +465,14 @@ std::shared_ptr<void> charging_allocator::acquire(reservation_backing& backing,
   block.block_size_ = size;
   return std::move(allocation.owner);
 }
-template <typename Block>
+template <typename Block, bool Pageable>
 Block charging_allocator::allocate_impl(uint64_t bytes, bool retained)
 {
   auto permit = state_.lock();
   if (!permit) throw std::logic_error("released temporary-memory permit");
-  auto ledger     = permit->ledger;
-  uint64_t charge = 0;
+  auto ledger        = permit->ledger;
+  uint64_t charge    = 0;
+  auto backing_bytes = bytes;
   {
     std::lock_guard lock(ledger->mutex);
     if (ledger->closed || !permit->accepting)
@@ -438,11 +481,23 @@ Block charging_allocator::allocate_impl(uint64_t bytes, bool retained)
     auto& unit    = ledger->units.at(permit->key);
     bool overflow = false;
     try {
-      if (ledger->grant) charge = ledger->grant->handle->charge_size(bytes);
+      if constexpr (Pageable) {
+        const auto page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) {
+          ++ledger->allocation_failures;
+          throw preparation_resource_error("could not determine the pageable mapping page size",
+                                           false);
+        }
+        backing_bytes = round(bytes, static_cast<uint64_t>(page));
+        overflow =
+          backing_bytes > std::numeric_limits<size_t>::max() ||
+          backing_bytes > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+      }
+      if (!overflow && ledger->grant) charge = ledger->grant->handle->charge_size(backing_bytes);
     } catch (std::overflow_error const&) {
       overflow = true;
     }
-    if (overflow || charge < bytes ||
+    if (overflow || charge < backing_bytes ||
         (retained ? charge > unit.retained_limit - unit.retained ||
                       charge > ledger->retained_limit - ledger->retained
                   : charge > permit->temporary_limit - permit->temporary)) {
@@ -457,17 +512,26 @@ Block charging_allocator::allocate_impl(uint64_t bytes, bool retained)
   }
   try {
     Block block;
-    auto backing    = acquire(*ledger->grant->handle, bytes, block);
-    auto owner      = std::make_shared<allocation_owner>();
-    owner->ledger   = ledger;
-    owner->permit   = retained ? nullptr : permit;
-    owner->key      = permit->key;
-    owner->charge   = charge;
-    owner->retained = retained;
-    owner->backing  = std::move(backing);
+    if constexpr (Pageable) {
+      // Establish metadata ownership before mapping. After mmap succeeds,
+      // adopting the pre-debited charge and giving the block its owner cannot throw.
+      auto mapping = std::shared_ptr<pageable_allocation_owner>(
+        new pageable_allocation_owner{static_cast<size_t>(backing_bytes)},
+        pageable_allocation_owner::release);
+      mapping->address = ::mmap(
+        nullptr, mapping->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (mapping->address == MAP_FAILED)
+        throw std::system_error(errno, std::generic_category(), "retained pageable mmap");
+      mapping->account.emplace(ledger, nullptr, permit->key, charge, true);
+      block.data_  = static_cast<std::byte*>(mapping->address);
+      block.owner_ = std::move(mapping);
+    } else {
+      auto backing = acquire(*ledger->grant->handle, bytes, block);
+      block.owner_ = std::make_shared<allocation_owner>(
+        ledger, retained ? nullptr : permit, permit->key, charge, retained, std::move(backing));
+    }
     block.size_     = bytes;
     block.retained_ = retained;
-    block.owner_    = std::move(owner);
     return block;
   } catch (...) {
     auto original = std::current_exception();

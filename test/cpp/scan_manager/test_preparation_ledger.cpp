@@ -32,12 +32,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <future>
 #include <limits>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cerrno>
+#endif
 
 using namespace sirius::scan_manager;
 using sirius::scan_manager::test::test_reservation_provider;
@@ -983,6 +991,121 @@ TEST_CASE("Retained-only preparation jobs acquire permits without temporary stor
   CHECK_THROWS_AS(ledger.allocator(next).allocate_retained(1), preparation_resource_error);
   CHECK(ledger.bound_exceeded() == 2);
 }
+
+#if defined(__linux__)
+TEST_CASE("Retained pageable backing is unmapped with its last owner", "[scan_preparation][ledger]")
+{
+  auto const system_page = ::sysconf(_SC_PAGESIZE);
+  REQUIRE(system_page > 0);
+  auto const page  = static_cast<uint64_t>(system_page);
+  auto const bytes = page + 1;
+  test_reservation_provider provider;
+  provider.grant_bytes = 3 * page;
+  charged_block backing;
+  uintptr_t address = 0;
+  {
+    preparation_ledger ledger(provider);
+    std::array scans{scan_envelope{
+      .units = {{{page}, 0}}, .retained = {2 * page}, .qualified = true, .minimum_permits = 1}};
+    REQUIRE(ledger.admit(scans, host, 1).deferred);
+    CHECK(ledger.granted_capacity() == 3 * page);
+    constexpr unit_key reader{1, 1};
+    auto permit = ledger.try_acquire_unit(reader, 2 * page, 0);
+    REQUIRE(permit);
+    auto reader_allocator = ledger.allocator(permit);
+    CHECK_FALSE(reader_allocator.allocate_retained_pageable(0));
+    backing = reader_allocator.allocate_retained_pageable(bytes);
+    REQUIRE(backing);
+    CHECK(backing.retained());
+    CHECK(backing.size() == bytes);
+    CHECK(ledger.charged_bytes(reader) == 2 * page);
+    CHECK(provider.seen->allocations == 0);
+    address = reinterpret_cast<uintptr_t>(backing.data());
+    CHECK(address % page == 0);
+    backing.data()[bytes - 1] = std::byte{42};
+    permit.release();
+    ledger.retire_unit(reader);
+    CHECK(ledger.permits_in_flight() == 0);
+
+    constexpr unit_key staging{1, 2};
+    auto work = ledger.try_acquire_unit(staging, 0, page);
+    REQUIRE(work);
+    auto copy = ledger.allocator(work).allocate(1);
+    CHECK(provider.seen->allocations == 1);
+    CHECK(provider.seen->requests == 1);
+  }
+  CHECK(provider.outstanding() == 1);
+  CHECK(backing.data()[bytes - 1] == std::byte{42});
+  unsigned char pages[2]{};
+  REQUIRE(::mincore(reinterpret_cast<void*>(address), 2 * page, pages) == 0);
+  backing.release();
+  const auto status = ::mincore(reinterpret_cast<void*>(address), 2 * page, pages);
+  const auto error  = errno;
+  CHECK(status == -1);
+  CHECK(error == ENOMEM);
+  CHECK(provider.outstanding() == 0);
+}
+
+TEST_CASE("Retained pageable admission includes page rounding", "[scan_preparation][ledger]")
+{
+  auto const system_page = ::sysconf(_SC_PAGESIZE);
+  REQUIRE(system_page > 0);
+  auto const page  = static_cast<uint64_t>(system_page);
+  auto const bytes = page + 1;
+  test_reservation_provider provider;
+  provider.grant_bytes = bytes;
+  preparation_ledger ledger(provider);
+  std::array scans{scan_envelope{
+    .units = {{{}, 0}}, .retained = {bytes}, .qualified = true, .minimum_permits = 1}};
+  REQUIRE(ledger.admit(scans, host, 1).deferred);
+  constexpr unit_key reader{1, 1};
+  auto permit = ledger.try_acquire_unit(reader, bytes, 0);
+  REQUIRE(permit);
+  auto allocator = ledger.allocator(permit);
+  try {
+    allocator.allocate_retained_pageable(bytes);
+    FAIL("page-rounded request must exceed the retained envelope");
+  } catch (preparation_resource_error const& error) {
+    CHECK(error.bound_exceeded);
+    CHECK(error.original == nullptr);
+  }
+  CHECK(ledger.charged_bytes(reader) == 0);
+  CHECK(ledger.bound_exceeded() == 1);
+  CHECK(ledger.allocation_failures() == 0);
+  auto admitted = allocator.allocate_retained_pageable(page);
+  REQUIRE(admitted);
+  CHECK(ledger.charged_bytes(reader) == page);
+}
+
+TEST_CASE("Retained pageable extent must support pointer differences", "[scan_preparation][ledger]")
+{
+  const auto system_page = ::sysconf(_SC_PAGESIZE);
+  REQUIRE(system_page > 1);
+  const auto page  = static_cast<uint64_t>(system_page);
+  const auto bytes = static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+  REQUIRE(bytes % page != 0);
+  const auto rounded = bytes + (page - bytes % page);
+  test_reservation_provider provider;
+  provider.grant_bytes = rounded;
+  preparation_ledger ledger(provider);
+  std::array scans{scan_envelope{
+    .units = {{{}, 0}}, .retained = {rounded}, .qualified = true, .minimum_permits = 1}};
+  REQUIRE(ledger.admit(scans, host, 1).deferred);
+  constexpr unit_key reader{1, 1};
+  auto permit = ledger.try_acquire_unit(reader, rounded, 0);
+  REQUIRE(permit);
+  try {
+    ledger.allocator(permit).allocate_retained_pageable(bytes);
+    FAIL("page-rounded extent must fit ptrdiff_t");
+  } catch (preparation_resource_error const& error) {
+    CHECK(error.bound_exceeded);
+    CHECK(error.original == nullptr);
+  }
+  CHECK(ledger.charged_bytes(reader) == 0);
+  CHECK(ledger.bound_exceeded() == 1);
+  CHECK(ledger.allocation_failures() == 0);
+}
+#endif
 
 TEST_CASE("HOST reservation failure does not retry or leave a partial grant",
           "[scan_preparation][ledger][host]")
