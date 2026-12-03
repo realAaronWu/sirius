@@ -20,6 +20,7 @@
 
 #include <catch.hpp>
 #include <duckdb/common/multi_file/multi_file_function.hpp>
+#include <duckdb/execution/physical_plan_generator.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
 namespace {
@@ -45,6 +46,8 @@ struct capture_probe : duckdb::ClientContextState {
   std::shared_ptr<bound_read_identity const> captured;
   counting_provider provider;
   unsigned captures = 0, capture_begin = 0, capture_end = 0, provider_entry = 0;
+  duckdb::vector<duckdb::LogicalType> original_types;
+  duckdb::vector<std::string> original_names;
   std::vector<unsigned> entries_at_capture_begin, entries_at_capture_end;
   bool pre_decline = false, preparation_seen_in_capture = false;
 };
@@ -67,6 +70,8 @@ bool verify_binding(duckdb::BaseTableFunction const&,
 
 bound_read_view capture_binding(duckdb::BoundTableFunction const& function,
                                 duckdb::FunctionData const* data,
+                                std::span<duckdb::LogicalType const> original_types,
+                                std::span<std::string const> original_names,
                                 duckdb::ClientContext& context)
 {
   auto probe     = capture_for(context);
@@ -78,13 +83,15 @@ bound_read_view capture_binding(duckdb::BoundTableFunction const& function,
 
   auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(data);
   if (!bind) throw std::logic_error("capture requires the original Parquet binding");
+  probe->original_types.assign(original_types.begin(), original_types.end());
+  probe->original_names.assign(original_names.begin(), original_names.end());
   bound_read_identity identity;
   for (auto const& entry : sirius::planner::registered_connectors())
     if (entry.function_name == function.GetName())
       identity.source = {entry.function_name, entry.kind, entry.registry_profile};
   identity.data_view   = provider_read_identity{probe->binding_key};
-  identity.bound_types = bind->types;
-  identity.bound_names = duckdb::IdentifiersToStrings(bind->names);
+  identity.bound_types = probe->original_types;
+  identity.bound_names = probe->original_names;
   bound_read_view view;
   view.replay_policy = {function.GetName().GetIdentifierName(),
                         sirius::transparent::byte_source_class::local_file,
@@ -184,6 +191,70 @@ TEST_CASE("Normal GPU planning captures the provider identity once",
   REQUIRE(fixture.probe->requests.size() == 1);
   CHECK(fixture.probe->requests.count(record.contract.contract_id) == 1);
   CHECK(fixture.probe->requests.begin()->second.lowerings == 1);
+}
+
+TEST_CASE("Connector capture receives the full schema through every plan entry point",
+          "[planner][scan_preparation][connector_capture][isolated_context]")
+{
+  capture_fixture fixture;
+  fixture.run_ok("COPY (SELECT 42 AS id, 'filter-only' AS label) TO " +
+                 fixture.files.file_literal("full_schema.parquet") + " (FORMAT PARQUET)");
+  auto sql     = "SELECT id FROM " + fixture.parquet("full_schema.parquet");
+  auto logical = fixture.con.ExtractPlan(sql);
+  REQUIRE(logical);
+  auto* get = find_get(*logical);
+  REQUIRE(get);
+  REQUIRE(get->returned_types.size() == 2);
+  REQUIRE(get->types.size() == 1);
+  SECTION("original logical binding")
+  {
+    auto view = capture_bound_read_view(*get, *fixture.con.context);
+    REQUIRE(view.identity);
+  }
+  SECTION("original DuckDB physical binding")
+  {
+    duckdb::PhysicalPlanGenerator generator(*fixture.con.context);
+    auto physical = generator.Plan(std::move(logical));
+    REQUIRE(physical);
+    auto views = capture_bound_read_views(physical->Root(), *fixture.con.context);
+    REQUIRE(views.size() == 1);
+  }
+  SECTION("Sirius physical binding") { fixture.attempt(std::move(logical)); }
+  CHECK(fixture.capture->original_types ==
+        duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                            duckdb::LogicalType::VARCHAR});
+  CHECK(fixture.capture->original_names == duckdb::vector<std::string>{"id", "label"});
+}
+
+TEST_CASE("Connector identity observes the original bound schema rather than private bind layout",
+          "[planner][scan_preparation][connector_capture][isolated_context]")
+{
+  capture_fixture fixture;
+  auto logical = fixture.con.ExtractPlan(fixture.query());
+  REQUIRE(logical);
+  auto* get = find_get(*logical);
+  REQUIRE(get);
+  auto original          = capture_bound_read_view(*get, *fixture.con.context);
+  get->returned_types[0] = duckdb::LogicalType::BIGINT;
+  auto changed_type      = capture_bound_read_view(*get, *fixture.con.context);
+  CHECK(canonical_read_view_text(original) != canonical_read_view_text(changed_type));
+  get->names[0]     = duckdb::Identifier("renamed");
+  auto changed_name = capture_bound_read_view(*get, *fixture.con.context);
+  CHECK(canonical_read_view_text(changed_type) != canonical_read_view_text(changed_name));
+}
+
+TEST_CASE("Incomplete original schema is refused before the provider capture callback",
+          "[planner][scan_preparation][connector_capture][isolated_context]")
+{
+  capture_fixture fixture;
+  auto logical = fixture.con.ExtractPlan(fixture.query());
+  REQUIRE(logical);
+  auto* get = find_get(*logical);
+  REQUIRE(get);
+  get->returned_types.clear();
+  CHECK_THROWS_WITH(capture_bound_read_view(*get, *fixture.con.context),
+                    Catch::Matchers::ContainsSubstring("complete original schema"));
+  CHECK(fixture.capture->captures == 0);
 }
 
 TEST_CASE("Pre-declined GPU scans retain the connector capture",

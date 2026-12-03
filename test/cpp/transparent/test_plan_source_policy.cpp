@@ -135,6 +135,48 @@ duckdb::unique_ptr<duckdb::LogicalGet> file_scan(std::string name, std::string p
 
 struct non_standard_discovery_error {};
 
+TEST_CASE("Unverified Paimon scans cannot acquire CPU replay permission",
+          "[transparent][policy][plan_source_policy]")
+{
+  duckdb::DuckDB database(nullptr);
+  duckdb::Connection connection(database);
+  auto plan   = file_scan("paimon_scan", "/unverified/input");
+  auto policy = derive_plan_source_policy(*plan, *connection.context);
+  REQUIRE(policy.discovery_complete);
+  REQUIRE(policy.scans.size() == 1);
+  CHECK(policy.scans.front().source == byte_source_class::unclassified);
+  CHECK_FALSE(policy.cpu_replay_permitted());
+  CHECK_FALSE(policy.reads_sirius_owned_s3());
+  CHECK(policy.scans.front().function_name == "paimon_scan");
+
+  duckdb::LogicalDummyScan mixed(duckdb::TableIndex(0));
+  mixed.children.push_back(std::move(plan));
+  mixed.children.push_back(file_scan("unregistered_reader", "/other/input"));
+  auto combined = derive_plan_source_policy(mixed, *connection.context);
+  REQUIRE(combined.discovery_complete);
+  REQUIRE(combined.scans.size() == 2);
+  CHECK_FALSE(combined.cpu_replay_permitted());
+}
+
+TEST_CASE("Native-reader policy is independent of a bound URI spelling",
+          "[transparent][policy][plan_source_policy]")
+{
+  replay_parquet_fixture fixture;
+  scoped_connector_overrides policy(
+    *fixture.db.instance, {parquet_policy_override(byte_source_class::native_reader, false)});
+  auto plan      = fixture.bind();
+  auto& get      = fixture.scan(*plan);
+  auto& bind     = get.bind_data->Cast<duckdb::MultiFileBindData>();
+  bind.file_list = duckdb::make_shared_ptr<duckdb::SimpleMultiFileList>(
+    duckdb::vector<duckdb::OpenFileInfo>{duckdb::OpenFileInfo("s3://native-reader/test")});
+  auto source = derive_plan_source_policy(*plan, *fixture.con.context);
+  REQUIRE(source.discovery_complete);
+  REQUIRE(source.scans.size() == 1);
+  CHECK(source.scans.front().source == byte_source_class::native_reader);
+  CHECK_FALSE(source.cpu_replay_permitted());
+  CHECK_FALSE(source.reads_sirius_owned_s3());
+}
+
 struct throwing_list final : duckdb::SimpleMultiFileList {
   explicit throwing_list(bool non_standard = false)
     : SimpleMultiFileList({}), non_standard(non_standard)
@@ -178,6 +220,65 @@ struct external_child_operator final : duckdb::PhysicalOperator {
   }
 };
 }  // namespace
+
+TEST_CASE("Unverified Paimon policy still inspects its bound file list",
+          "[transparent][policy][plan_source_policy]")
+{
+  auto const physical = GENERATE(false, true);
+  CAPTURE(physical);
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto logical = file_scan("paimon_scan", "s3://bucket/replay-policy.parquet");
+  auto& list   = logical->bind_data->Cast<duckdb::MultiFileBindData>().file_list;
+  auto derive  = [&] {
+    if (!physical) return derive_plan_source_policy(*logical, *con.context);
+    duckdb::PhysicalPlan plan(duckdb::Allocator::Get(*con.context));
+    auto& scan = plan.Make<duckdb::PhysicalTableScan>(duckdb::vector<duckdb::LogicalType>{},
+                                                      logical->function,
+                                                      std::move(logical->bind_data),
+                                                      duckdb::vector<duckdb::LogicalType>{},
+                                                      duckdb::vector<duckdb::ColumnIndex>{},
+                                                      duckdb::vector<duckdb::idx_t>{},
+                                                      duckdb::vector<std::string>{},
+                                                      nullptr,
+                                                      0,
+                                                      duckdb::ExtraOperatorInfo{},
+                                                      duckdb::vector<duckdb::Value>{},
+                                                      duckdb::virtual_column_map_t{});
+    return derive_plan_source_policy(scan, *con.context);
+  };
+
+  SECTION("the same scan keeps both the Paimon and S3 vetoes")
+  {
+    auto policy = derive();
+    REQUIRE(policy.discovery_complete);
+    REQUIRE(policy.scans.size() == 1);
+    CHECK(policy.scans.front().function_name == "paimon_scan");
+    CHECK(policy.reads_sirius_owned_s3());
+    CHECK_FALSE(policy.cpu_replay_permitted());
+    CHECK_THROWS_WITH(require_cpu_replay(policy, "", "forced GPU failure"),
+                      Catch::Matchers::ContainsSubstring("S3 CPU fallback is not supported"));
+  }
+  SECTION("an inventory failure retains the Paimon veto")
+  {
+    list        = duckdb::make_shared_ptr<throwing_list>();
+    auto policy = derive();
+    REQUIRE_FALSE(policy.discovery_complete);
+    REQUIRE(policy.discovery_error);
+    REQUIRE(policy.scans.size() == 1);
+    CHECK(policy.scans.front().function_name == "paimon_scan");
+    CHECK_FALSE(policy.cpu_replay_permitted());
+    CHECK_THROWS_WITH(
+      require_cpu_replay(policy, "", "forced GPU failure"),
+      Catch::Matchers::ContainsSubstring("Paimon source verification is unavailable"));
+  }
+  SECTION("an inventory interrupt remains an interrupt")
+  {
+    list =
+      duckdb::make_shared_ptr<throwing_list>(std::make_exception_ptr(duckdb::InterruptException()));
+    CHECK_THROWS_AS(derive(), duckdb::InterruptException);
+  }
+}
 
 TEST_CASE("Registered replay veto survives local MultiFile classification and capture",
           "[transparent][planner][policy][connector_replay]")

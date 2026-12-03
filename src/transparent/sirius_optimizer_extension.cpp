@@ -20,6 +20,7 @@
 #include "planner/connector_registry.hpp"
 #include "planner/delim_cte_proof.hpp"
 #include "planner/delim_cte_rewrites.hpp"
+#include "planner/paimon_initial_select.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
@@ -28,6 +29,7 @@
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
@@ -442,8 +444,8 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
   // reaches finalize (e.g. Connection::ExtractPlan) is structurally rejected
   // at the next attempt by the generation check.
   //
-  // Plan-copy failures make the query ineligible for GPU execution. Optimizer
-  // hooks must not throw, so log a readable message and decline the plan.
+  // A failed optional plan copy can decline GPU execution. A cancellation
+  // still ends the query and must reach DuckDB with its original type.
   try {
     auto const* captured = plan.get();
     if (plan->type == duckdb::LogicalOperatorType::LOGICAL_EXECUTE ||
@@ -452,7 +454,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
       captured = plan->children[0].get();
     }
     conn_state->set_captured_original_views(
-      sirius::op::scan::capture_bound_read_views(*captured, context));
+      sirius::op::scan::capture_bound_read_views(*captured, context, true));
     // The subquery rewrites on @p copy; returns the subqueries the EXISTS rewrite replaced. A
     // rewrite that fails is left out by starting over from a fresh copy. The delim reuse runs
     // first, so its failure starts over before the EXISTS rewrite has replaced anything.
@@ -507,6 +509,12 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     ctx->record_exists_minmax_rewrites(exists_rewrites);
     ctx->record_partial_aggregate_pushdowns(pushed_aggregates);
     conn_state->set_captured_plan(std::move(copy));
+  } catch (duckdb::InterruptException const&) {
+    throw;
+  } catch (sirius::planner::paimon_initial_select_unsupported const&) {
+    // Keep the refusal for finalize's existing whole-plan replay decision.
+    // No original read view or candidate plan has been published.
+    conn_state->set_captured_original_views({}, true);
   } catch (duckdb::NotImplementedException& e) {
     // Plan not serializable — skip GPU. Logged because a silent skip here is
     // indistinguishable from "GPU ran and was slow": the query still returns correct

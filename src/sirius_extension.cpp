@@ -72,6 +72,7 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/paimon_initial_select.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
@@ -2783,6 +2784,12 @@ static void SetEnableDuckdbFallback(ClientContext& /*context*/,
   // binary, to later test cases that create their own database).
 }
 
+static void SetEnablePaimonGpu(ClientContext&, SetScope, Value& parameter)
+{
+  if (BooleanValue::Get(parameter) && !sirius::planner::paimon_gpu_available)
+    throw InvalidInputException(sirius::planner::paimon_gpu_unavailable_diagnostic);
+}
+
 static void SetEnableRegexJitImpl(ClientContext& context, SetScope scope, Value& parameter)
 {
   if (scope == SetScope::GLOBAL)
@@ -3591,6 +3598,20 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                            // prior connection's SET may have mutated (that leaked the
                            // fallback policy into every freshly-created database).
     SetEnableDuckdbFallback);
+
+  add_sirius_option(config,
+                    option_visibility::user,
+                    "enable_paimon_gpu",
+                    "Enable the local append-only Paimon native GPU reader",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(false),
+                    SetEnablePaimonGpu);
+  add_sirius_option(config,
+                    option_visibility::user,
+                    "paimon_reader_pool_bytes",
+                    "Retained Sirius backing in bytes for each Paimon reader and planning pool",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(16ULL << 20));
 
   add_sirius_option(config,
                     option_visibility::internal,

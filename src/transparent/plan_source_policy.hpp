@@ -32,7 +32,8 @@ enum class byte_source_class : uint8_t {
   sirius_owned_s3,
   duckdb_native,
   stream,
-  unclassified
+  unclassified,
+  native_reader
 };
 struct scan_source_policy {
   std::string function_name;
@@ -46,6 +47,7 @@ struct plan_source_policy {
   std::exception_ptr discovery_error = {};
   [[nodiscard]] bool cpu_replay_permitted() const noexcept;
   [[nodiscard]] bool reads_sirius_owned_s3() const noexcept;
+  [[nodiscard]] bool has_retained_paimon() const;
   [[nodiscard]] std::string reason() const;
 };
 plan_source_policy derive_plan_source_policy(duckdb::PhysicalOperator const&,

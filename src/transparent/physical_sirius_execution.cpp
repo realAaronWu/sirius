@@ -17,6 +17,7 @@
 #include "transparent/physical_sirius_execution.hpp"
 
 #include "log/logging.hpp"
+#include "planner/paimon_initial_select.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
@@ -354,6 +355,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       if (sirius_plan) {
         SIRIUS_LOG_INFO("Transparent execution: reusing finalize-validated Sirius plan");
       } else {
+        if (!logical_plan_ && source_policy_.has_retained_paimon())
+          throw duckdb::NotImplementedException("Paimon retained plan unavailable at execution");
         SIRIUS_LOG_INFO("Transparent execution: rebuilding Sirius plan at execute ({})",
                         logical_plan_ ? "from logical plan template" : "from SQL replan");
       }
@@ -367,9 +370,12 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         // fall back to re-parsing + re-binding the unbound SQL statement, which
         // exercises the same bind path the very first run did.
         duckdb::unique_ptr<duckdb::LogicalOperator> fresh_plan;
-        auto rebuild_origin   = candidate_origin::replan;
-        bool copied_from_hook = false;
+        auto rebuild_origin        = candidate_origin::replan;
+        bool copied_from_hook      = false;
+        bool const retained_paimon = source_policy_.has_retained_paimon();
         if (logical_plan_) {
+          if (retained_paimon)
+            sirius::planner::require_initial_paimon_select(*logical_plan_, context.client);
           try {
             if (read_view_injection_stage == "execute_copy_fails") {
               throw duckdb::NotImplementedException("injected logical-plan copy failure");
@@ -384,6 +390,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           }
         }
         if (!fresh_plan) {
+          if (retained_paimon)
+            throw duckdb::NotImplementedException("Paimon retained plan unavailable at execution");
           // Suppress the optimizer hooks for this nested replan (the guard is a
           // no-op when Sirius has no per-connection state registered).
           duckdb::SiriusContext::InternalQueryGuard guard(context.client);
@@ -398,37 +406,48 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           duckdb::Optimizer optimizer(*duckdb_planner.binder, context.client);
           fresh_plan = optimizer.Optimize(std::move(duckdb_planner.plan));
         }
+        if (retained_paimon)
+          sirius::planner::require_initial_paimon_select(*fresh_plan, context.client);
         sirius::planner::sirius_physical_plan_generator planner(
           context.client, {{sirius::value_of(window->query_id())}, 0});
         // A copy of the hook-captured plan keeps its CTE_REF indexes, so its proofs still hold.
         if (copied_from_hook) { planner.cte_reader_proofs = cte_reader_proofs_; }
         planner.copy_statement_sql = query_sql_;
-        sirius_plan                = planner.create_plan(std::move(fresh_plan));
-        if (read_view_injection_stage == "execute") {
-          planner.read_views->inject_mismatch_for_testing(false);
-        }
-        auto comparison =
-          compare_read_views(rebuild_origin,
-                             logical_original_views_ ? &*logical_original_views_ : nullptr,
-                             physical_original_views_,
-                             *planner.read_views);
-        if (!comparison.equal) {
-          auto message = describe_read_view_mismatch(comparison);
-          if (state.sirius_context) {
-            state.sirius_context->record_transparent_read_view_mismatch();
+
+        std::optional<std::string> read_view_correspondence;
+        auto verify_read_views = [&] {
+          if (read_view_injection_stage == "execute") {
+            planner.read_views->inject_mismatch_for_testing(false);
           }
-          SIRIUS_LOG_INFO("Transparent execution read-view comparison failed ({}): {}",
-                          rebuild_origin == candidate_origin::copy ? "copy" : "replan",
-                          message);
-          throw duckdb::ExecutorException(message);
-        }
-        share_equal_read_view_identities(
-          logical_original_views_ ? &*logical_original_views_ : nullptr,
-          physical_original_views_,
-          *planner.read_views);
+          auto comparison =
+            compare_read_views(rebuild_origin,
+                               logical_original_views_ ? &*logical_original_views_ : nullptr,
+                               physical_original_views_,
+                               *planner.read_views,
+                               retained_paimon);
+          if (!comparison.equal) {
+            auto message = describe_read_view_mismatch(comparison);
+            if (state.sirius_context) {
+              state.sirius_context->record_transparent_read_view_mismatch();
+            }
+            SIRIUS_LOG_INFO("Transparent execution read-view comparison failed ({}): {}",
+                            rebuild_origin == candidate_origin::copy ? "copy" : "replan",
+                            message);
+            throw duckdb::ExecutorException(message);
+          }
+          share_equal_read_view_identities(
+            logical_original_views_ ? &*logical_original_views_ : nullptr,
+            physical_original_views_,
+            *planner.read_views);
+          read_view_correspondence = std::move(comparison.correspondence);
+        };
+        std::optional<absl::FunctionRef<void()>> before_scan_preparation;
+        if (retained_paimon) before_scan_preparation.emplace(verify_read_views);
+        sirius_plan = planner.create_plan(std::move(fresh_plan), before_scan_preparation);
+        if (!before_scan_preparation) verify_read_views();
         planner.read_views->publish_correspondence(
           sirius::op::scan::certificate_evidence_scope::binding_correspondence,
-          comparison.correspondence,
+          std::move(read_view_correspondence.value()),
           physical_original_views_);
       }
 

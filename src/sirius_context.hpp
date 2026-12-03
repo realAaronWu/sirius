@@ -278,10 +278,11 @@ class SiriusConnectionState : public ClientContextState {
     return captured_generation_ == planning_generation_ ? std::move(proofs) : nullptr;
   }
 
-  void set_captured_original_views(std::vector<sirius::op::scan::logical_bound_read_view> views)
+  void set_captured_original_views(std::vector<sirius::op::scan::logical_bound_read_view> views,
+                                   bool initial_paimon_shape_refused = false)
   {
-    captured_original_views_ =
-      sirius::op::scan::logical_bound_read_view_capture{planning_generation_, std::move(views)};
+    captured_original_views_ = sirius::op::scan::logical_bound_read_view_capture{
+      planning_generation_, std::move(views), initial_paimon_shape_refused};
   }
 
   std::optional<sirius::op::scan::logical_bound_read_view_capture>

@@ -26,6 +26,8 @@
 #include "op/sirius_physical_operator.hpp"
 #include "planner/delim_cte_proof.hpp"
 
+#include <absl/functional/function_ref.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -140,9 +142,11 @@ class sirius_physical_plan_generator {
 
  public:
   //! Creates a plan from the logical operator. This involves resolving column bindings and
-  //! generating physical operator nodes.
+  //! generating physical operator nodes. The optional synchronous check runs after successful
+  //! scan certification and before collecting statement preparation requests.
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(
-    duckdb::unique_ptr<duckdb::LogicalOperator> logical);
+    duckdb::unique_ptr<duckdb::LogicalOperator> logical,
+    std::optional<absl::FunctionRef<void()>> before_scan_preparation = std::nullopt);
 
   //! Whether or not we can (or should) use a batch-index based operator for executing the given
   //! sink
@@ -366,6 +370,7 @@ class sirius_physical_plan_generator {
   //! rewrite over hand-built operator trees and assert the wrapper shapes and physical-sidecar
   //! copies directly.
   void insert_gpu_pipeline_operators(
-    duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan);
+    duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan,
+    std::optional<absl::FunctionRef<void()>> before_scan_preparation = std::nullopt);
 };
 }  // namespace sirius::planner

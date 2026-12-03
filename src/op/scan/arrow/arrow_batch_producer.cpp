@@ -172,7 +172,8 @@ std::shared_ptr<owned_arrow_batch> copy_input(ArrowSchema const& source_schema,
         bits[row / 8] |= ((original[(begin + row) / 8] >> ((begin + row) % 8)) & 1) << (row % 8);
       column->buffers[1] = bits;
     } else {
-      auto width   = cudf::size_of(types[i]);
+      auto width =
+        detail::is_arrow_narrow_decimal(types[i]) ? sizeof(__int128_t) : cudf::size_of(types[i]);
       auto* values = alloc(rows * width);
       if (rows)
         std::memcpy(
@@ -206,10 +207,11 @@ void detail::validate_arrow_copy_input(ArrowSchema const& schema,
   auto types = validate_arrow_host_flat(schema, array, metadata_lengths);
   if (types.size() != program.input_types->size())
     throw transparent::arrow_schema_drift_error("Arrow offered input exceeds its declared bounds");
-  if (types != *program.input_types)
-    throw transparent::arrow_schema_drift_error("Arrow offered schema drift");
+  for (size_t i = 0; i < types.size(); ++i)
+    if (!detail::arrow_host_type_matches(types[i], program.input_types->at(i)))
+      throw transparent::arrow_schema_drift_error("Arrow offered schema drift");
   if (copy_size(schema, array, types) > aligned(bounds.max_copy_bytes) ||
-      arrow_import_staging_bytes(array, types) > bounds.staging_bytes)
+      arrow_import_staging_bytes(array, *program.input_types) > bounds.staging_bytes)
     throw sm::preparation_resource_error("Arrow offered input exceeds copy or normalization bounds",
                                          true);
   for (size_t i = 0; i < types.size(); ++i) {
@@ -218,7 +220,8 @@ void detail::validate_arrow_copy_input(ArrowSchema const& schema,
     std::string_view format(schema.children[i]->format);
     (void)std::from_chars(format.data() + 2, format.data() + format.size(), precision);
     if (program.decimal_precisions.size() != types.size() ||
-        program.decimal_precisions[i] != precision)
+        program.decimal_precisions[i] != precision ||
+        !detail::arrow_decimal_precision_fits(precision, program.input_types->at(i)))
       throw transparent::arrow_schema_drift_error("Arrow offered decimal precision drift");
   }
 }
