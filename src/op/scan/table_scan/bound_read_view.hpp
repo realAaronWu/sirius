@@ -44,7 +44,13 @@ class sirius_physical_table_scan;
 }
 namespace sirius::op::scan {
 /// Storage or streaming source category used by scan admission.
-enum class source_kind : uint8_t { duckdb_native, parquet_local, parquet_s3, stream_source };
+enum class source_kind : uint8_t {
+  duckdb_native,
+  parquet_local,
+  parquet_s3,
+  stream_source,
+  native_reader
+};
 /// Detail available in captured file observations, not a snapshot guarantee.
 enum class evidence_depth : uint8_t { path, path_and_size, path_size_and_tag };
 
@@ -168,6 +174,7 @@ struct logical_bound_read_view_capture {
   /// Registry generation to which these original logical bindings belong.
   uint64_t planning_generation = 0;
   std::vector<logical_bound_read_view> views;
+  bool initial_paimon_shape_refused = false;
 };
 
 struct iceberg_snapshot_binding {
@@ -204,7 +211,8 @@ std::shared_ptr<bound_read_identity const> make_bound_read_identity(
   read_view_capture_metrics* metrics = nullptr);
 bound_read_view capture_bound_read_view(duckdb::LogicalGet const&, duckdb::ClientContext&);
 std::vector<logical_bound_read_view> capture_bound_read_views(duckdb::LogicalOperator const&,
-                                                              duckdb::ClientContext&);
+                                                              duckdb::ClientContext&,
+                                                              bool initial_paimon_only = false);
 bound_read_view capture_bound_read_view(duckdb::PhysicalTableScan const&, duckdb::ClientContext&);
 std::vector<bound_read_view> capture_bound_read_views(duckdb::PhysicalOperator const&,
                                                       duckdb::ClientContext&);

@@ -20,6 +20,8 @@
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/paimon_borrowed_schema.hpp"
+#include "planner/paimon_initial_select.hpp"
 #include "sirius_registration.hpp"
 
 #include <duckdb/catalog/catalog.hpp>
@@ -311,6 +313,11 @@ struct capture_input {
   duckdb::named_argument_map_t const* named_parameters;
   std::span<std::string const> resolved_paths;
   bool collect_evidence;
+  std::span<duckdb::LogicalType const> original_types;
+  std::variant<std::span<std::string const>, std::span<duckdb::Identifier const>> original_names;
+  std::span<duckdb::ColumnIndex const> columns{};
+  std::span<duckdb::ProjectionIndex const> projection_slots{};
+  bool initial_paimon_shape_supported = true;
 };
 
 struct path_encoding_info {
@@ -355,7 +362,35 @@ bound_read_view capture(capture_input input, duckdb::ClientContext& context)
   auto const* source = planner::lookup_connector(input.function, input.bind_data, context);
   if (!source) { throw std::runtime_error("cannot capture an unverified scan source"); }
 
-  if (source->capture) return source->capture(input.function, input.bind_data, context);
+  if (source->capture) {
+    auto const is_paimon = source->function_name == "paimon_scan";
+    if (is_paimon)
+      planner::validate_paimon_borrowed_projection(
+        input.columns, input.projection_slots, input.original_types.size());
+    // LogicalGet keeps Identifiers, while physical scans already own strings.
+    // Convert only for a connector hook; built-in capture does not need a copy.
+    return std::visit(
+      [&](auto names) -> bound_read_view {
+        if (is_paimon) {
+          planner::validate_paimon_borrowed_schema(input.original_types, names);
+          if (!input.initial_paimon_shape_supported)
+            throw planner::paimon_initial_select_unsupported();
+        } else if (input.original_types.size() != names.size())
+          throw std::invalid_argument("Connector capture requires the complete original schema");
+        if constexpr (std::is_same_v<typename decltype(names)::element_type, std::string const>) {
+          return source->capture(
+            input.function, input.bind_data, input.original_types, names, context);
+        } else {
+          std::vector<std::string> strings;
+          strings.reserve(names.size());
+          for (auto const& name : names)
+            strings.push_back(name.GetIdentifierName());
+          return source->capture(
+            input.function, input.bind_data, input.original_types, strings, context);
+        }
+      },
+      input.original_names);
+  }
 
   bound_read_identity identity;
   identity.source = {source->function_name, source->kind, source->registry_profile};
@@ -762,22 +797,49 @@ std::string canonical_read_view_text(bound_read_view const& view)
   return view.identity->fingerprint.canonical;
 }
 
+static bound_read_view capture_logical_view(duckdb::LogicalGet const& get,
+                                            duckdb::ClientContext& context,
+                                            bool initial_paimon_shape_supported)
+{
+  return capture({get.function,
+                  get.bind_data.get(),
+                  get.parameters,
+                  &get.named_parameters,
+                  {},
+                  true,
+                  get.returned_types,
+                  std::span<duckdb::Identifier const>{get.names},
+                  get.GetColumnIds(),
+                  get.projection_ids,
+                  initial_paimon_shape_supported},
+                 context);
+}
+
 bound_read_view capture_bound_read_view(duckdb::LogicalGet const& get,
                                         duckdb::ClientContext& context)
 {
-  return capture(
-    {get.function, get.bind_data.get(), get.parameters, &get.named_parameters, {}, true}, context);
+  return capture_logical_view(get, context, true);
 }
 
 std::vector<logical_bound_read_view> capture_bound_read_views(duckdb::LogicalOperator const& root,
-                                                              duckdb::ClientContext& context)
+                                                              duckdb::ClientContext& context,
+                                                              bool initial_paimon_only)
 {
   std::vector<logical_bound_read_view> captured;
   auto visit = [&](auto&& self, duckdb::LogicalOperator const& op) -> void {
     if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
       auto const& get = op.Cast<duckdb::LogicalGet>();
-      if (planner::lookup_connector(get, context)) {
-        captured.push_back({get.table_index.index, capture_bound_read_view(get, context)});
+      if (auto const* source = planner::lookup_connector(get, context)) {
+        bool const shape_supported = !initial_paimon_only ||
+                                     source->function_name != "paimon_scan" ||
+                                     planner::is_initial_paimon_select(root, get);
+        captured.push_back(
+          {get.table_index.index, capture_logical_view(get, context, shape_supported)});
+      } else if (get.function.GetName() == "paimon_scan") {
+        // An unverified Paimon occurrence cannot be omitted from the original
+        // binding evidence. Abort the capture before the optimizer can copy
+        // the plan or publish a partial record for finalize.
+        throw duckdb::NotImplementedException("Paimon source verification is unavailable");
       }
     }
     for (auto const& child : op.children) {
@@ -791,7 +853,15 @@ std::vector<logical_bound_read_view> capture_bound_read_views(duckdb::LogicalOpe
 bound_read_view capture_bound_read_view(duckdb::PhysicalTableScan const& get,
                                         duckdb::ClientContext& context)
 {
-  return capture({get.function, get.bind_data.get(), get.parameters, nullptr, {}, true}, context);
+  return capture({get.function,
+                  get.bind_data.get(),
+                  get.parameters,
+                  nullptr,
+                  {},
+                  true,
+                  get.returned_types,
+                  std::span<std::string const>{get.names}},
+                 context);
 }
 
 std::vector<bound_read_view> capture_bound_read_views(duckdb::PhysicalOperator const& root,
@@ -822,7 +892,9 @@ bound_read_view capture_bound_read_view(sirius::op::sirius_physical_table_scan c
                   get.parameters,
                   &get.named_parameters,
                   resolved_paths,
-                  false},
+                  false,
+                  get.duckdb_returned_types,
+                  std::span<std::string const>{get.names}},
                  context);
 }
 }  // namespace sirius::op::scan

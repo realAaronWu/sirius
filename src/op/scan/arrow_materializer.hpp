@@ -70,6 +70,25 @@ void validate_arrow_binding(arrow_bound_schema const&, materialization_program c
 
 std::vector<cudf::data_type> validate_arrow_host_flat(
   ArrowSchema const&, ArrowArray const&, arrow_metadata_lengths const& metadata_lengths = {});
+namespace detail {
+inline bool is_arrow_narrow_decimal(cudf::data_type type) noexcept
+{
+  return type.id() == cudf::type_id::DECIMAL32 || type.id() == cudf::type_id::DECIMAL64;
+}
+// Legacy host inputs use physical DECIMAL128 even for a bound narrow decimal.
+inline bool arrow_host_type_matches(cudf::data_type physical, cudf::data_type bound) noexcept
+{
+  return physical == bound || (physical.id() == cudf::type_id::DECIMAL128 &&
+                               physical.scale() == bound.scale() && is_arrow_narrow_decimal(bound));
+}
+inline bool arrow_decimal_precision_fits(int32_t precision, cudf::data_type bound) noexcept
+{
+  auto maximum = bound.id() == cudf::type_id::DECIMAL32   ? 9
+                 : bound.id() == cudf::type_id::DECIMAL64 ? 18
+                                                          : 38;
+  return precision > 0 && precision <= maximum;
+}
+}  // namespace detail
 // Conservative PMR storage for a validated flat input, including allocation alignment.
 std::size_t arrow_import_staging_bytes(ArrowArray const&, std::span<cudf::data_type const>);
 // The caller keeps the lane, stream and output MR/backing alive through output

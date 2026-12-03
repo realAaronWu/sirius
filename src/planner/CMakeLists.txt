@@ -46,3 +46,16 @@ target_sources(
           sirius_plan_set_operation.cpp
           sirius_plan_top_n.cpp
           sirius_plan_window.cpp)
+
+# Paimon's metadata provider currently qualifies Linux dynamic LOAD only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(sirius_objects PRIVATE paimon_metadata_provider.cpp
+                  paimon_metadata_schema.cpp paimon_scan_adapter.cpp
+                  ../op/scan/paimon/paimon_read_metadata.cpp)
+  if(SIRIUS_ENABLE_PAIMON_SDK)
+    target_sources(sirius_objects PRIVATE paimon_attempt_provenance.cpp)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/paimon_scan_adapter.cpp"
+                 TARGET_DIRECTORY sirius_objects APPEND PROPERTY COMPILE_DEFINITIONS
+                 SIRIUS_ENABLE_PAIMON_SDK=1)
+  endif()
+endif()

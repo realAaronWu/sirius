@@ -21,6 +21,7 @@
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "duckdb/common/helper.hpp"
+#include "duckdb/common/enums/prepared_statement_mode.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -41,6 +42,8 @@
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
+#include "planner/connector_registry.hpp"
+#include "planner/paimon_initial_select.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
@@ -2152,8 +2155,39 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   auto source_policy = prepared.physical_plan ? sirius::transparent::derive_plan_source_policy(
                                                   prepared.physical_plan->Root(), context)
                                               : sirius::transparent::plan_source_policy{{}, false};
+  bool const retained_paimon = source_policy.has_retained_paimon();
+
+  // A failed original capture leaves no binding to compare after a rebind. Both
+  // SQL replanning and logical-plan copying could resolve Paimon's latest snapshot.
+  // A failed optional plan copy can still use the retained original capture.
+  bool const initial_paimon_shape_refused =
+    logical_original_views && logical_original_views->initial_paimon_shape_refused;
+  if (retained_paimon || initial_paimon_shape_refused) {
+    if (!sirius::planner::paimon_gpu_enabled(context)) {
+      sirius::transparent::require_s3_cpu_replay(source_policy, current_query_sql,
+                                                "Paimon native GPU execution is disabled");
+      return leave_to_duckdb();
+    }
+    // Do not install a retained physical HOST grant in a cacheable DuckDB
+    // statement. The initial profile prepares only for a directly executed SELECT.
+    if (mode == PreparedStatementMode::PREPARE_ONLY ||
+        statement.statement_type == StatementType::PREPARE_STATEMENT ||
+        statement.statement_type == StatementType::EXECUTE_STATEMENT)
+      throw NotImplementedException("Paimon native GPU execution requires a direct SELECT");
+  }
+  if (initial_paimon_shape_refused || (retained_paimon && !logical_original_views)) {
+    std::string const message =
+      std::string(initial_paimon_shape_refused ? sirius::planner::paimon_initial_select_diagnostic
+                                               : "Paimon original read view unavailable") +
+      "; CPU replay is not supported";
+    sirius::transparent::require_s3_cpu_replay(source_policy, current_query_sql, message);
+    throw NotImplementedException(message);
+  }
 
   if (!logical_plan) {
+    if (retained_paimon)
+      throw NotImplementedException(
+        "Paimon retained plan unavailable; CPU replay is not supported");
     if (current_query_sql.empty()) { return leave_to_duckdb(); }
     try {
       InternalQueryGuard guard(context);  // suppress recursive optimizer hooks
@@ -2226,14 +2260,22 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
 
   bool took_over = false;
   try {
-    // Copy can rebind table functions, whose bind callbacks may acquire maintenance access.
-    // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
+    // DuckDB can replace returned types during deserialization or a fresh SQL
+    // bind. Check borrowed schema and projection before validation serializes them.
+    if (retained_paimon) sirius::planner::require_initial_paimon_select(*logical_plan, context);
     duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
-    bool plan_is_copyable = true;
-    try {
-      validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
-    } catch (NotImplementedException&) {
-      plan_is_copyable = false;
+    if (retained_paimon) {
+      // The direct SELECT consumes this candidate once. Another DuckDB plan copy
+      // would rebind the scan and could resolve a snapshot committed since capture.
+      validation_plan = std::move(logical_plan);
+    } else {
+      // Copy can rebind table functions, whose callbacks may acquire maintenance
+      // access. Finish it before taking a planning permit.
+      try {
+        validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
+      } catch (NotImplementedException&) {
+        // Validate by consuming the logical plan below.
+      }
     }
 
     // Protect pin-registry reads and GPU plan validation against maintenance. Both SQL
@@ -2261,55 +2303,66 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
 
     planner->cte_reader_proofs  = cte_reader_proofs;
     planner->copy_statement_sql = current_query_sql;
+
+    std::optional<std::string> read_view_correspondence;
+    auto verify_read_views = [&] {
+      duckdb::Value read_view_injection;
+      if (context.TryGetCurrentSetting("sirius_test_inject_read_view_mismatch",
+                                       read_view_injection) &&
+          !read_view_injection.IsNull()) {
+        auto const stage = read_view_injection.ToString();
+        if (stage == "finalize" || stage == "swap") {
+          planner->read_views->inject_mismatch_for_testing(stage == "swap");
+        }
+      }
+
+      auto comparison = sirius::transparent::compare_read_views(
+        candidate_source,
+        logical_original_views ? &*logical_original_views : nullptr,
+        physical_original_views,
+        *planner->read_views,
+        retained_paimon);
+      if (!comparison.equal) {
+        auto message = sirius::transparent::describe_read_view_mismatch(comparison);
+        record_transparent_read_view_mismatch();
+        SIRIUS_LOG_INFO(
+          "Transparent execution read-view comparison failed ({}): {}",
+          candidate_source == sirius::transparent::candidate_origin::copy ? "copy" : "replan",
+          message);
+        throw NotImplementedException(message);
+      }
+      sirius::transparent::share_equal_read_view_identities(
+        logical_original_views ? &*logical_original_views : nullptr,
+        physical_original_views,
+        *planner->read_views);
+      read_view_correspondence = std::move(comparison.correspondence);
+    };
+    std::optional<absl::FunctionRef<void()>> before_scan_preparation;
+    if (retained_paimon) before_scan_preparation.emplace(verify_read_views);
     // Hand the validated plan over instead of discarding it, so the first execution can skip
     // an identical rebuild. Stamp the pinned-registry epoch the plan was built against: the
     // execution window re-checks it and rebuilds if a pin or unpin landed in between.
     auto const validated_plan_pin_epoch = get_scan_manager().pin_registry_epoch();
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan;
-    if (plan_is_copyable) {
-      validated_sirius_plan = planner->create_plan(std::move(validation_plan));
+    if (validation_plan) {
+      validated_sirius_plan =
+        planner->create_plan(std::move(validation_plan), before_scan_preparation);
     } else {
       // Validate by consuming the freshly re-planned logical_plan; the
       // PhysicalSiriusExecution operator re-plans from the SQL string we
       // cached above when the one-shot validated plan has been consumed.
-      validated_sirius_plan = planner->create_plan(std::move(logical_plan));
+      validated_sirius_plan =
+        planner->create_plan(std::move(logical_plan), before_scan_preparation);
       logical_plan.reset();  // signal PhysicalSiriusExecution to use the SQL replan path
     }
     // The plan's distributed query number, if it has one: a later statement that reuses the plan
     // (EXECUTE of a prepared statement) ties it to its own execution window.
     auto const validated_distributed_query = conn_state ? conn_state->planned_distributed_query : 0;
 
-    duckdb::Value read_view_injection;
-    if (context.TryGetCurrentSetting("sirius_test_inject_read_view_mismatch",
-                                     read_view_injection) &&
-        !read_view_injection.IsNull()) {
-      auto const stage = read_view_injection.ToString();
-      if (stage == "finalize" || stage == "swap") {
-        planner->read_views->inject_mismatch_for_testing(stage == "swap");
-      }
-    }
-
-    auto comparison = sirius::transparent::compare_read_views(
-      candidate_source,
-      logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    if (!comparison.equal) {
-      auto message = sirius::transparent::describe_read_view_mismatch(comparison);
-      record_transparent_read_view_mismatch();
-      SIRIUS_LOG_INFO(
-        "Transparent execution read-view comparison failed ({}): {}",
-        candidate_source == sirius::transparent::candidate_origin::copy ? "copy" : "replan",
-        message);
-      throw NotImplementedException(message);
-    }
-    sirius::transparent::share_equal_read_view_identities(
-      logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
+    if (!before_scan_preparation) verify_read_views();
     planner->read_views->publish_correspondence(
       sirius::op::scan::certificate_evidence_scope::binding_correspondence,
-      comparison.correspondence,
+      std::move(read_view_correspondence.value()),
       physical_original_views);
 
     SIRIUS_LOG_INFO("Transparent execution: Sirius physical plan generated successfully");

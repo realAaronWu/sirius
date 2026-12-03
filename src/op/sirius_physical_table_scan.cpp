@@ -57,11 +57,13 @@ sirius_physical_table_scan::sirius_physical_table_scan(
   duckdb::vector<duckdb::Value> parameters_p,
   duckdb::virtual_column_map_t virtual_columns_p,
   std::size_t projected_output_count_p,
-  duckdb::vector<duckdb::LogicalType> duckdb_types_p)
+  duckdb::vector<duckdb::LogicalType> duckdb_types_p,
+  duckdb::vector<duckdb::LogicalType> duckdb_returned_types_p)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::TABLE_SCAN, std::move(types), estimated_cardinality),
     function(std::move(function_p)),
     duckdb_types(std::move(duckdb_types_p)),
+    duckdb_returned_types(std::move(duckdb_returned_types_p)),
     bind_data(std::move(bind_data_p)),
     returned_types(std::move(returned_types_p)),
     column_ids(std::move(column_ids_p)),

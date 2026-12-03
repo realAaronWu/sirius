@@ -41,7 +41,9 @@ struct produced_arrow_input {
   std::shared_ptr<owned_arrow_batch> batch;
   std::shared_ptr<prepared_visibility const> provenance;
 };
-struct arrow_end_of_stream {};
+struct arrow_end_of_stream {
+  std::shared_ptr<prepared_visibility const> provenance{};
+};
 using arrow_production = std::variant<produced_arrow_input, arrow_end_of_stream>;
 // An explicit producer interruption that was independent of the coordinator
 // token. Preserve DuckDB's INTERRUPT type for the replay boundary.

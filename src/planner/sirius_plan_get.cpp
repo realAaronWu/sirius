@@ -848,8 +848,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     throw duckdb::NotImplementedException(
       "Expressions pushed into a scan are not supported in Sirius");
   }
-  auto column_ids = op.GetColumnIds();
-  for (auto const& column : column_ids) {
+  for (auto const& column : op.GetColumnIds()) {
     if (column.IsPushdownExtract()) {
       throw duckdb::NotImplementedException(
         "Nested field extraction pushed into a scan is not supported in Sirius");
@@ -894,6 +893,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   if (marked_decline && !contract_provenance.first_pre_decline) {
     contract_provenance.first_pre_decline = std::pair{marked_decline->reason, marked_decline->text};
   }
+  auto column_ids = op.GetColumnIds();
 
   auto sirius_state = context.registered_state
                         ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
@@ -1330,8 +1330,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       std::move(op.parameters),
       std::move(op.virtual_columns),
       projected_output_count,
-      op.returned_types);
-    node->named_parameters = std::move(op.named_parameters);
+      op.returned_types,
+      source->capture ? op.returned_types : duckdb::vector<duckdb::LogicalType>{});
+    node->named_parameters             = std::move(op.named_parameters);
     planned_scan_sources.insert_or_assign(node.get(), &op);
     node->read_views                   = read_views;
     node->scan_node_id                 = next_scan_node_id++;
@@ -1407,7 +1408,8 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     std::move(op.parameters),
     std::move(op.virtual_columns),
     projected_output_count,
-    original_types);
+    original_types,
+    source->capture ? op.returned_types : duckdb::vector<duckdb::LogicalType>{});
   if (!physical_types.empty() && physical_types.size() == node->types.size()) {
     node->set_physical_types(std::move(physical_types));
     node->sidecar_from_gpu_tier_pin =

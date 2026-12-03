@@ -243,7 +243,11 @@ struct arrow_import_ingestible::impl {
       throw;
     }
     check_read_stop(stop);
-    if (std::holds_alternative<arrow_end_of_stream>(result)) {
+    if (auto const* end = std::get_if<arrow_end_of_stream>(&result)) {
+      if (binding.validate_eof) {
+        binding.validate_eof(end->provenance.get(), claim->key);
+        check_read_stop(stop);
+      }
       state->eos_sequence = claim->key.unit_id;
       state->eos          = true;
       return {};
@@ -302,6 +306,7 @@ struct arrow_import_ingestible::impl {
                            *validator,
                            binding.program.generation,
                            info.profiles);
+    if (binding.validate_provenance && binding.validate_eof) check_read_stop(stop);
     state->accepted = true;
     return result_info;
   }
@@ -401,6 +406,16 @@ std::vector<size_t> arrow_import_ingestible::materialized_column_order() const
 materializer_contract_identity arrow_import_ingestible::materializer() const
 {
   return {materializer_kind::stream, "arrow_host_flat_v1", impl_->validator};
+}
+bool arrow_import_ingestible::matches_binding(
+  uint64_t contract,
+  uint64_t generation,
+  std::shared_ptr<void const> const& identity) const noexcept
+{
+  auto const& bound = impl_->binding;
+  return bound.program.contract == contract && bound.program.generation == generation &&
+         bound.read_identity == identity && !bound.read_identity.owner_before(identity) &&
+         !identity.owner_before(bound.read_identity);
 }
 bool arrow_import_ingestible::has_row_filter() const noexcept
 {

@@ -185,7 +185,8 @@ read_view_comparison compare_read_views_impl(
   std::span<original_binding_ref const> logical_original,
   std::span<op::scan::read_view_fingerprint const* const> physical_original,
   std::span<candidate_binding const> planned,
-  std::span<candidate_binding const> skipped)
+  std::span<candidate_binding const> skipped,
+  bool require_logical_original)
 {
   // Skipped definitions get the same identity checks; only replan's single correspondence,
   // which names the scan the GPU reads, considers planned scans alone.
@@ -228,6 +229,10 @@ read_view_comparison compare_read_views_impl(
     if (logical_original.size() == 1 &&
         same_identity(logical_original.front().view, planned.front().view)) {
       selector_original = logical_original.front().view;
+    }
+    if (require_logical_original && !selector_original) {
+      result.reason = "binding_mismatch";
+      return result;
     }
     if (!selector_proven(*planned.front().view, selector_original)) {
       result.reason = "selector_unproven";
@@ -298,14 +303,15 @@ read_view_comparison compare_read_views(
   physical.reserve(physical_original.size());
   for (auto const& fingerprint : physical_original)
     physical.push_back(&fingerprint);
-  return compare_read_views_impl(origin, logical, physical, candidate, skipped);
+  return compare_read_views_impl(origin, logical, physical, candidate, skipped, false);
 }
 
 read_view_comparison compare_read_views(
   candidate_origin origin,
   op::scan::logical_bound_read_view_capture const* logical_original,
   std::span<op::scan::bound_read_view const> physical_original,
-  read_view_registry const& candidate)
+  read_view_registry const& candidate,
+  bool require_logical_original)
 {
   std::vector<original_binding_ref> logical;
   if (logical_original) {
@@ -325,8 +331,8 @@ read_view_comparison compare_read_views(
     physical.push_back(&view.identity->fingerprint);
   }
   auto bindings = candidate.candidate_bindings();
-  auto result =
-    compare_read_views_impl(origin, logical, physical, bindings, candidate.skipped_bindings());
+  auto result   = compare_read_views_impl(
+    origin, logical, physical, bindings, candidate.skipped_bindings(), require_logical_original);
   if (!physical_original.empty()) result.original_depth = physical_original.front().depth;
   if (!bindings.empty() && bindings.front().view) {
     result.candidate_depth = bindings.front().view->depth;
@@ -551,7 +557,8 @@ op::scan::scan_contract_id read_view_registry::allocate_declined_scan(
   auto kind = op::scan::materializer_kind::parquet;
   if (connector.kind == op::scan::source_kind::duckdb_native) {
     kind = op::scan::materializer_kind::duckdb_native;
-  } else if (connector.kind == op::scan::source_kind::stream_source) {
+  } else if (connector.kind == op::scan::source_kind::stream_source ||
+             connector.kind == op::scan::source_kind::native_reader) {
     kind = op::scan::materializer_kind::stream;
   } else if (connector.function_name == "iceberg_scan") {
     kind = op::scan::materializer_kind::iceberg;

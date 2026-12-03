@@ -75,7 +75,8 @@ read_view_comparison compare_read_views(
   candidate_origin,
   op::scan::logical_bound_read_view_capture const* logical_original,
   std::span<op::scan::bound_read_view const> physical_original,
-  read_view_registry const& candidate);
+  read_view_registry const& candidate,
+  bool require_logical_original = false);
 void share_equal_read_view_identities(op::scan::logical_bound_read_view_capture* logical_original,
                                       std::span<op::scan::bound_read_view> physical_original,
                                       read_view_registry const& candidate);

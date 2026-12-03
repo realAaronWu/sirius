@@ -82,6 +82,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/mark_join_conversion.hpp"
+#include "planner/paimon_initial_select.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 #include "planner/sirius_plan_window.hpp"
@@ -115,6 +116,22 @@
 #include <vector>
 
 namespace sirius::planner {
+
+void require_initial_paimon_select(duckdb::LogicalOperator const& root,
+                                   duckdb::ClientContext& context)
+{
+  auto const nodes = initial_paimon_select_nodes(root);
+  if (!nodes.get) throw paimon_initial_select_unsupported();
+  auto const& get       = *nodes.get;
+  auto const* connector = lookup_connector(get, context);
+  if (!connector || connector->function_name != "paimon_scan")
+    throw duckdb::NotImplementedException("Paimon source verification is unavailable");
+  validate_paimon_borrowed_schema(get.returned_types,
+                                  std::span<duckdb::Identifier const>{get.names});
+  validate_paimon_borrowed_projection(
+    get.GetColumnIds(), get.projection_ids, get.returned_types.size());
+  if (!is_initial_paimon_select(root, get)) throw paimon_initial_select_unsupported();
+}
 
 std::vector<std::string> resolve_parquet_scan_file_paths(
   std::string_view function_name,
@@ -638,7 +655,8 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
 
 void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
                             sirius::operator_params const& params,
-                            duckdb::ClientContext& context)
+                            duckdb::ClientContext& context,
+                            bool retained_read_views_checked)
 {
   using namespace sirius::op::scan;
   using namespace sirius::scan_manager;
@@ -661,6 +679,9 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     auto& scan = node.template Cast<sirius::op::sirius_physical_table_scan>();
     if (auto const* connector = lookup_connector(scan.function, scan.bind_data.get(), context);
         connector && connector->prepare) {
+      if (connector->function_name == "paimon_scan" && !retained_read_views_checked)
+        throw scan_verdict_declined("Paimon preparation requires verified retained read views",
+                                    {{scan.contract_id, verdict_reason::evidence_missing}});
       if (auto request = connector->prepare(scan, params, context)) {
         if (!request->prepare || !request->bind || !request->rollback)
           throw std::invalid_argument("incomplete preparation resource request");
@@ -1155,25 +1176,38 @@ plan_lineage collect_semantic_lineage(op::sirius_physical_operator& node,
     plan_lineage result;
     result.columns.resize(scan.types.size());
     if (scan.function.GetName() != "seq_scan" && scan.children.empty() && !scan.pre_declined) {
-      op::scan::parquet_ingestible_table_info info;
-      populate_parquet_schema(info, scan, context);
-      // Lineage must permit the same carrier-free virtual layout as the plain
-      // Parquet metadata reader. The ingestible still checks its final physical
-      // dependencies and read-mode eligibility before producing any split.
       auto const& function_name = scan.function.GetName();
-      bool const allow_metadata_only =
-        (function_name == "parquet_scan" || function_name == "read_parquet" ||
-         function_name == "sirius_read_parquet") &&
-        info.has_requested_user_virtual_columns() &&
-        (!scan.sirius_dynamic_filters || !scan.sirius_dynamic_filters->has_producers());
-      auto layout = op::scan::build_scan_plan(info.column_ids,
-                                              info.projection_ids,
-                                              info.names,
-                                              info.returned_types,
-                                              info.projected_output_count,
-                                              info.partition_indices,
-                                              info.virtual_columns,
-                                              allow_metadata_only);
+      auto layout               = [&] {
+        if (function_name == "paimon_scan") {
+          auto const* connector = lookup_connector(scan.function, scan.bind_data.get(), context);
+          if (connector && connector->kind == op::scan::source_kind::native_reader) {
+            return op::scan::build_scan_plan(scan.column_ids,
+                                             scan.projection_ids,
+                                             scan.names,
+                                             scan.returned_types,
+                                             scan.projected_output_count,
+                                                           {});
+          }
+        }
+        op::scan::parquet_ingestible_table_info info;
+        populate_parquet_schema(info, scan, context);
+        // Lineage must permit the same carrier-free virtual layout as the plain
+        // Parquet metadata reader. The ingestible still checks its final physical
+        // dependencies and read-mode eligibility before producing any split.
+        bool const allow_metadata_only =
+          (function_name == "parquet_scan" || function_name == "read_parquet" ||
+           function_name == "sirius_read_parquet") &&
+          info.has_requested_user_virtual_columns() &&
+          (!scan.sirius_dynamic_filters || !scan.sirius_dynamic_filters->has_producers());
+        return op::scan::build_scan_plan(info.column_ids,
+                                         info.projection_ids,
+                                         info.names,
+                                         info.returned_types,
+                                         info.projected_output_count,
+                                         info.partition_indices,
+                                         info.virtual_columns,
+                                         allow_metadata_only);
+      }();
       scan.semantic_columns.assign(layout.data_columns.size(), false);
       for (std::size_t d = 0; d < layout.data_columns.size(); ++d)
         result.inputs.push_back({&scan, d});
@@ -1417,8 +1451,8 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
     // correspondence must not lose the snapshot of a refused scan occurrence.
     // Other sources keep the existing pre-capture refusal order.
     if (entry->capture) {
-      scan.bound_view = std::make_shared<bound_read_view const>(
-        entry->capture(scan.function, scan.bind_data.get(), context));
+      scan.bound_view =
+        std::make_shared<bound_read_view const>(capture_bound_read_view(scan, context));
     }
     scan.contract_id = scan.read_views->allocate_declined_scan(scan, *entry);
     certification_result result;
@@ -1455,6 +1489,8 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
   auto materializer_kind = sirius::op::scan::materializer_kind::parquet;
   if (entry->kind == sirius::op::scan::source_kind::duckdb_native) {
     materializer_kind = sirius::op::scan::materializer_kind::duckdb_native;
+  } else if (entry->kind == sirius::op::scan::source_kind::native_reader) {
+    materializer_kind = sirius::op::scan::materializer_kind::stream;
   } else if (entry->function_name == "iceberg_scan") {
     materializer_kind = sirius::op::scan::materializer_kind::iceberg;
   }
@@ -2387,7 +2423,8 @@ void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
 }
 
 void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan)
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan,
+  std::optional<absl::FunctionRef<void()>> before_scan_preparation)
 {
   // Sink wraps use resolved sizing params, or hardware defaults without a context.
   // The context also observes compressed-materialization counters for PARTITION wraps.
@@ -2433,7 +2470,8 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (contract_provenance.injections.pause_after_certify_ms)
     std::this_thread::sleep_for(
       std::chrono::milliseconds{contract_provenance.injections.pause_after_certify_ms});
-  prepare_scan_statement(*plan, op_params, context);
+  if (before_scan_preparation) (*before_scan_preparation)();
+  prepare_scan_statement(*plan, op_params, context, before_scan_preparation.has_value());
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
@@ -2468,7 +2506,9 @@ bool has_delim_join(duckdb::LogicalOperator const& op)
 }  // namespace
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
-sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOperator> op)
+sirius_physical_plan_generator::create_plan(
+  duckdb::unique_ptr<duckdb::LogicalOperator> op,
+  std::optional<absl::FunctionRef<void()>> before_scan_preparation)
 {
   // Sirius plans a correlated subquery only as the CTE DuckDB makes of it by default. With
   // `delim_join_as_cte = false` (deprecated in DuckDB) a subquery DuckDB cannot flatten arrives as
@@ -2583,7 +2623,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // pure topology pass over `build_pipelines` virtuals; `set_parent_ops` then derives every
   // `_parent_op` from the final tree for the tree-parent-lookup wiring.
   try {
-    insert_gpu_pipeline_operators(plan);
+    insert_gpu_pipeline_operators(plan, before_scan_preparation);
   } catch (duckdb::NotImplementedException const&) {
     preserve_first_pre_decline();
     throw;
