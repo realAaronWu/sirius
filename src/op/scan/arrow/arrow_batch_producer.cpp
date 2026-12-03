@@ -172,8 +172,8 @@ std::shared_ptr<owned_arrow_batch> copy_input(ArrowSchema const& source_schema,
         bits[row / 8] |= ((original[(begin + row) / 8] >> ((begin + row) % 8)) & 1) << (row % 8);
       column->buffers[1] = bits;
     } else {
-      auto width = detail::is_arrow_narrow_decimal(types[i]) ? sizeof(__int128_t)
-                                                            : cudf::size_of(types[i]);
+      auto width =
+        detail::is_arrow_narrow_decimal(types[i]) ? sizeof(__int128_t) : cudf::size_of(types[i]);
       auto* values = alloc(rows * width);
       if (rows)
         std::memcpy(

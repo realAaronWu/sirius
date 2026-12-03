@@ -22,9 +22,9 @@
 #include "planner/paimon_attempt_provenance.hpp"
 #include "sirius_config.hpp"
 
+#include <dlfcn.h>
 #include <paimon/fs/file_system_factory.h>
 #include <paimon/memory/memory_pool.h>
-#include <dlfcn.h>
 
 #include <array>
 #include <filesystem>
@@ -183,12 +183,12 @@ certification_result certify(bound_table_scan const& contract,
     // Validate the optimized layout against the original schema before native
     // admission. Do not mistake optional pruning for evaluating these residuals.
     auto planned = prepare_paimon_arrow_binding(scan, schema);
-    scan.certified_paimon = std::make_shared<paimon_scan_binding>(
-      paimon_scan_binding{std::move(provider),
-                          std::move(*metadata),
-                          std::move(schema),
-                          std::move(planned),
-                          pool.GetValue<uint64_t>()});
+    scan.certified_paimon =
+      std::make_shared<paimon_scan_binding>(paimon_scan_binding{std::move(provider),
+                                                                std::move(*metadata),
+                                                                std::move(schema),
+                                                                std::move(planned),
+                                                                pool.GetValue<uint64_t>()});
   } catch (duckdb::NotImplementedException const&) {
     return refuse(
       eligibility_verdict::unsupported,
@@ -196,7 +196,7 @@ certification_result certify(bound_table_scan const& contract,
       "Paimon optimized columns or required residual are outside the qualified profile");
   }
   certification_result result;
-  result.verdict = eligibility_verdict::supported;
+  result.verdict      = eligibility_verdict::supported;
   result.later_checks = check_bit(later_check::host_staged);
   return result;
 #else
@@ -218,8 +218,8 @@ std::shared_ptr<void> load_native_modules()
     Dl_info core{};
     if (!dladdr(reinterpret_cast<void const*>(&::paimon::GetMemoryPool), &core) || !core.dli_fname)
       throw std::runtime_error("Cannot locate the linked Paimon SDK");
-    auto path = std::filesystem::path(core.dli_fname).parent_path();
-    auto loaded = std::make_shared<std::array<std::shared_ptr<void>, 3>>();
+    auto path    = std::filesystem::path(core.dli_fname).parent_path();
+    auto loaded  = std::make_shared<std::array<std::shared_ptr<void>, 3>>();
     size_t index = 0;
     for (auto plugin : {"libpaimon_local_file_system.so",
                         "libpaimon_avro_file_format.so",
@@ -284,11 +284,10 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table
   return lower_prepared_scan(std::move(scan.prepared_ingestible), scan, params, context, mode);
 }
 #else
-duckdb::unique_ptr<op::sirius_physical_operator> lower(
-  op::sirius_physical_table_scan& scan,
-  operator_params const&,
-  duckdb::ClientContext&,
-  dynamic_filter_apply_mode)
+duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table_scan& scan,
+                                                       operator_params const&,
+                                                       duckdb::ClientContext&,
+                                                       dynamic_filter_apply_mode)
 {
   decline_native_preparation(scan);
 }
@@ -298,24 +297,25 @@ std::optional<scan_manager::preparation_request> prepare(op::sirius_physical_tab
                                                          duckdb::ClientContext&)
 {
 #ifdef SIRIUS_ENABLE_PAIMON_SDK
-  namespace sm = scan_manager;
+  namespace sm  = scan_manager;
   auto captured = scan.certified_paimon;
   if (captured && captured->reader_pool_bytes) {
-    auto binding = captured->planned.binding;
+    auto binding          = captured->planned.binding;
     binding.read_identity = std::shared_ptr<void const>(captured, binding.read_identity.get());
     bind_paimon_attempt_provenance(binding, captured->metadata.snapshot_id);
-    auto backing = std::make_shared<sm::charged_block>();
+    auto backing    = std::make_shared<sm::charged_block>();
     auto copy_bytes = std::min<uint64_t>(params.scan_task_batch_size, 8ULL << 20);
-    auto producer = std::make_shared<paimon_arrow_producer>(
-      binding.program, arrow_copy_limits{1 << 16, copy_bytes, copy_bytes},
+    auto producer   = std::make_shared<paimon_arrow_producer>(
+      binding.program,
+      arrow_copy_limits{1 << 16, copy_bytes, copy_bytes},
       [captured, backing](int64_t max_rows, sm::preparation_stop_token stop) {
         auto modules = load_native_modules();
-        auto pool = op::scan::detail::paimon_admitted_pool::create(std::move(*backing), modules);
+        auto pool    = op::scan::detail::paimon_admitted_pool::create(std::move(*backing), modules);
         auto filesystem = ::paimon::FileSystemFactory::Get("local", captured->metadata.path, {});
         if (!filesystem.ok()) throw std::runtime_error("Paimon local filesystem is unavailable");
         return open_paimon_read(captured->metadata,
                                 captured->planned.field_ids,
-                                {modules, std::move(pool), std::move(filesystem).value()},
+                                  {modules, std::move(pool), std::move(filesystem).value()},
                                 max_rows,
                                 stop);
       },
@@ -333,8 +333,8 @@ std::optional<scan_manager::preparation_request> prepare(op::sirius_physical_tab
         std::shared_ptr<sm::preparation_admission> admission) mutable {
         if (scan.prepared_ingestible) throw std::logic_error("Paimon driver already prepared");
         binding.admission = std::move(admission);
-        auto driver = std::make_shared<arrow_import_ingestible>(std::move(binding), producer);
-        *published = driver;
+        auto driver       = std::make_shared<arrow_import_ingestible>(std::move(binding), producer);
+        *published        = driver;
         scan.prepared_ingestible = std::move(driver);
       },
       [&scan, backing, published]() noexcept {

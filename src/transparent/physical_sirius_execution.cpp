@@ -370,8 +370,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         // fall back to re-parsing + re-binding the unbound SQL statement, which
         // exercises the same bind path the very first run did.
         duckdb::unique_ptr<duckdb::LogicalOperator> fresh_plan;
-        auto rebuild_origin   = candidate_origin::replan;
-        bool copied_from_hook = false;
+        auto rebuild_origin        = candidate_origin::replan;
+        bool copied_from_hook      = false;
         bool const retained_paimon = source_policy_.has_retained_paimon();
         if (logical_plan_) {
           if (retained_paimon)

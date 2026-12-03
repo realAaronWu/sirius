@@ -20,8 +20,8 @@
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
-#include "duckdb/common/helper.hpp"
 #include "duckdb/common/enums/prepared_statement_mode.hpp"
+#include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -2164,8 +2164,8 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     logical_original_views && logical_original_views->initial_paimon_shape_refused;
   if (retained_paimon || initial_paimon_shape_refused) {
     if (!sirius::planner::paimon_gpu_enabled(context)) {
-      sirius::transparent::require_s3_cpu_replay(source_policy, current_query_sql,
-                                                "Paimon native GPU execution is disabled");
+      sirius::transparent::require_s3_cpu_replay(
+        source_policy, current_query_sql, "Paimon native GPU execution is disabled");
       return leave_to_duckdb();
     }
     // Do not install a retained physical HOST grant in a cacheable DuckDB

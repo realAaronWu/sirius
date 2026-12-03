@@ -66,12 +66,12 @@ TEST_CASE("Scan reference comparison preserves callback and semantic identity",
 
 TEST_CASE("Built-in scan matching keeps its established callback contract", "[scan_reference]")
 {
-  auto reference = reference_function();
-  auto candidate = reference;
-  candidate.to_sql = to_sql;
+  auto reference                 = reference_function();
+  auto candidate                 = reference;
+  candidate.to_sql               = to_sql;
   candidate.verify_serialization = !reference.verify_serialization;
-  candidate.call_return_type = duckdb::StatementReturnType::NOTHING;
-  candidate.return_type = duckdb::TableFunctionReturnType::SET_RETURNING_FUNCTION;
+  candidate.call_return_type     = duckdb::StatementReturnType::NOTHING;
+  candidate.return_type          = duckdb::TableFunctionReturnType::SET_RETURNING_FUNCTION;
   CHECK(sirius::planner::detail::verified_callbacks(reference).matches(candidate));
   CHECK_FALSE(verified_scan_reference_matches(reference, candidate));
   candidate.get_table_entry = table_entry;

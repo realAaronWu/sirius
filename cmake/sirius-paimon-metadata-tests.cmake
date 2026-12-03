@@ -2,22 +2,28 @@
 # exporting test host; linking the DuckDB interface here would embed an engine.
 get_directory_property(
   _paimon_metadata_version DIRECTORY "${SIRIUS_DUCKDB_SOURCE_DIR}" DEFINITION
-                                    DUCKDB_NORMALIZED_VERSION)
+                                     DUCKDB_NORMALIZED_VERSION)
 get_directory_property(_paimon_metadata_duckdb_binary
                        DIRECTORY "${SIRIUS_DUCKDB_SOURCE_DIR}" BINARY_DIR)
-if(NOT _paimon_metadata_version OR NOT _paimon_metadata_duckdb_binary OR
-   NOT TARGET duckdb_platform)
-  message(FATAL_ERROR "Paimon test fixtures require matching DuckDB build metadata")
+if(NOT _paimon_metadata_version
+   OR NOT _paimon_metadata_duckdb_binary
+   OR NOT TARGET duckdb_platform)
+  message(
+    FATAL_ERROR "Paimon test fixtures require matching DuckDB build metadata")
 endif()
 
 function(sirius_add_paimon_metadata_test_dso target source)
   add_library(${target} SHARED ${source})
   target_include_directories(
-    ${target} PRIVATE
-    "$<TARGET_PROPERTY:sirius_duckdb_dependency,INTERFACE_INCLUDE_DIRECTORIES>")
+    ${target}
+    PRIVATE
+      "$<TARGET_PROPERTY:sirius_duckdb_dependency,INTERFACE_INCLUDE_DIRECTORIES>"
+  )
   target_compile_definitions(
-    ${target} PRIVATE
-    "$<TARGET_PROPERTY:sirius_duckdb_dependency,INTERFACE_COMPILE_DEFINITIONS>")
+    ${target}
+    PRIVATE
+      "$<TARGET_PROPERTY:sirius_duckdb_dependency,INTERFACE_COMPILE_DEFINITIONS>"
+  )
   # Keep the real SONAME distinct from the actual provider. DuckDB uses the
   # paimon filename alias below to select paimon_duckdb_cpp_init during LOAD.
   set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/test/cpp/${target}/$<CONFIG>")
@@ -42,22 +48,23 @@ function(sirius_add_paimon_metadata_test_dso target source)
       "-DVERSION_FIELD=${_paimon_metadata_version}" -DEXTENSION_VERSION=fixture
       "-DNULL_FILE=${SIRIUS_DUCKDB_SOURCE_DIR}/scripts/null.txt" -P
       "${SIRIUS_DUCKDB_SOURCE_DIR}/scripts/append_metadata.cmake"
-    COMMAND
-      "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:${target}>"
-      "$<TARGET_FILE_DIR:${target}>/paimon.duckdb_extension"
+    COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:${target}>"
+            "$<TARGET_FILE_DIR:${target}>/paimon.duckdb_extension"
     VERBATIM)
   add_dependencies(${target} duckdb_platform)
   # Metadata inputs must trigger a fresh link before the footer is appended;
   # target ordering alone does not invalidate an already-built DSO.
   set_property(
-    TARGET ${target} APPEND PROPERTY LINK_DEPENDS
-      "${_paimon_metadata_duckdb_binary}/duckdb_platform_out"
-      "${SIRIUS_DUCKDB_SOURCE_DIR}/scripts/append_metadata.cmake"
-      "${SIRIUS_DUCKDB_SOURCE_DIR}/scripts/null.txt")
+    TARGET ${target}
+    APPEND
+    PROPERTY LINK_DEPENDS
+             "${_paimon_metadata_duckdb_binary}/duckdb_platform_out"
+             "${SIRIUS_DUCKDB_SOURCE_DIR}/scripts/append_metadata.cmake"
+             "${SIRIUS_DUCKDB_SOURCE_DIR}/scripts/null.txt")
 endfunction()
 
-sirius_add_paimon_metadata_test_dso(
-  sirius_paimon_metadata_fixture test/cpp/utils/paimon_metadata_fixture.cpp)
+sirius_add_paimon_metadata_test_dso(sirius_paimon_metadata_fixture
+                                    test/cpp/utils/paimon_metadata_fixture.cpp)
 
 # This host tests the actual R2 source with the matching DuckDB host API,
 # without linking Sirius, a native SDK or GPU libraries. Root configuration
@@ -75,8 +82,9 @@ target_include_directories(
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(
-  sirius_paimon_metadata_test PRIVATE Catch2::Catch2WithMain absl::function_ref
-                                    sirius::duckdb_dependency OpenSSL::Crypto ${CMAKE_DL_LIBS})
+  sirius_paimon_metadata_test
+  PRIVATE Catch2::Catch2WithMain absl::function_ref sirius::duckdb_dependency
+          OpenSSL::Crypto ${CMAKE_DL_LIBS})
 sirius_link_duckdb_extensions(sirius_paimon_metadata_test PRIVATE)
 set_target_properties(
   sirius_paimon_metadata_test
@@ -88,25 +96,34 @@ set_target_properties(
 # Both hosts compile this source in the same directory scope. A source property
 # avoids propagating a fixture macro through copied target compile definitions.
 set_property(
-  SOURCE test/cpp/scan/test_paimon_metadata_provider.cpp
-  TARGET_DIRECTORY sirius_paimon_metadata_test
-  APPEND PROPERTY COMPILE_DEFINITIONS
-    "SIRIUS_METADATA_TEST_FIXTURE_DEFAULT=\"$<TARGET_FILE_DIR:sirius_paimon_metadata_fixture>/paimon.duckdb_extension\"")
+  SOURCE test/cpp/scan/test_paimon_metadata_provider.cpp TARGET_DIRECTORY
+         sirius_paimon_metadata_test
+  APPEND
+  PROPERTY
+    COMPILE_DEFINITIONS
+    "SIRIUS_METADATA_TEST_FIXTURE_DEFAULT=\"$<TARGET_FILE_DIR:sirius_paimon_metadata_fixture>/paimon.duckdb_extension\""
+)
 add_dependencies(sirius_paimon_metadata_test sirius_paimon_metadata_fixture)
 add_dependencies(sirius_unittest sirius_paimon_metadata_fixture)
 
-set(SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY "" CACHE FILEPATH
-    "Immutable matching real Paimon DSO for explicit dependency-proxy qualification")
+set(SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY
+    ""
+    CACHE
+      FILEPATH
+      "Immutable matching real Paimon DSO for explicit dependency-proxy qualification"
+)
 if(SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY)
-  if(NOT IS_ABSOLUTE "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}" OR
-     NOT EXISTS "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}" OR
-     IS_DIRECTORY "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}")
-    message(FATAL_ERROR "Paimon proxy qualification requires an existing provider file")
+  if(NOT IS_ABSOLUTE "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}"
+     OR NOT EXISTS "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}"
+     OR IS_DIRECTORY "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}")
+    message(
+      FATAL_ERROR
+        "Paimon proxy qualification requires an existing provider file")
   endif()
   add_library(sirius_paimon_metadata_test_provider SHARED IMPORTED)
   set_target_properties(
-    sirius_paimon_metadata_test_provider PROPERTIES
-    IMPORTED_LOCATION "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}")
+    sirius_paimon_metadata_test_provider
+    PROPERTIES IMPORTED_LOCATION "${SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY}")
   sirius_add_paimon_metadata_test_dso(
     sirius_paimon_metadata_dependency_proxy
     test/cpp/utils/paimon_metadata_dependency_proxy.cpp)
@@ -117,7 +134,8 @@ if(SIRIUS_PAIMON_TEST_PROVIDER_LIBRARY)
   set_target_properties(
     sirius_paimon_metadata_dependency_proxy
     PROPERTIES BUILD_RPATH_USE_ORIGIN ON
-               BUILD_RPATH "$<TARGET_FILE_DIR:sirius_paimon_metadata_test_provider>")
+               BUILD_RPATH
+               "$<TARGET_FILE_DIR:sirius_paimon_metadata_test_provider>")
   add_dependencies(sirius_paimon_metadata_test
                    sirius_paimon_metadata_dependency_proxy)
   add_dependencies(sirius_unittest sirius_paimon_metadata_dependency_proxy)

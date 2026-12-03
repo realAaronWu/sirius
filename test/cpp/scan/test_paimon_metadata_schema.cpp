@@ -58,7 +58,7 @@ TEST_CASE("Paimon schema visits exact ordered decoded bytes with caller scratch"
       legacy->schema_options.end(),
       [](auto const& a, auto const& b) { return a.first == b.first && a.second == b.second; }));
   };
-  auto sized  = visit_paimon_metadata_schema(value, types, names, check);
+  auto sized = visit_paimon_metadata_schema(value, types, names, check);
   CHECK(visits == 1);
   auto packed = visit_paimon_metadata_schema(
     value,

@@ -1332,7 +1332,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       projected_output_count,
       op.returned_types,
       source->capture ? op.returned_types : duckdb::vector<duckdb::LogicalType>{});
-    node->named_parameters             = std::move(op.named_parameters);
+    node->named_parameters = std::move(op.named_parameters);
     planned_scan_sources.insert_or_assign(node.get(), &op);
     node->read_views                   = read_views;
     node->scan_node_id                 = next_scan_node_id++;

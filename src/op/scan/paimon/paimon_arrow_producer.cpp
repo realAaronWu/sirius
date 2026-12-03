@@ -168,7 +168,7 @@ struct paimon_arrow_producer::impl {
   mutable std::mutex cancel_mutex;
   std::optional<std::stop_token> attempt_stop;
   std::atomic<stop_origin> interruption{stop_origin::none};
-  uint64_t attempt = 0;
+  uint64_t attempt              = 0;
   bool require_attempt_receipts = false;
   bool opened = false, eof = false, closed = false;
 
@@ -228,9 +228,9 @@ paimon_arrow_producer::paimon_arrow_producer(materialization_program program,
   if (program.arrow_schema)
     throw std::invalid_argument("Paimon producer does not supply an Arrow source profile");
   (void)copy_charge(bounds);
-  impl_->program = std::move(program);
-  impl_->bounds  = bounds;
-  impl_->open    = std::move(open);
+  impl_->program                  = std::move(program);
+  impl_->bounds                   = bounds;
+  impl_->open                     = std::move(open);
   impl_->require_attempt_receipts = require_attempt_receipts;
 }
 paimon_arrow_producer::~paimon_arrow_producer() = default;
