@@ -22,6 +22,11 @@
 #include "op/scan/dynamic_filter_merge.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
+#include "planner/verified_scan_reference.hpp"
+#ifdef __linux__
+#include "planner/paimon_metadata_provider.hpp"
+#include "planner/paimon_scan_adapter.hpp"
+#endif
 #include "planner/duckdb_host.hpp"
 #include "sirius_registration.hpp"
 
@@ -382,12 +387,17 @@ connector make_sirius_stream_source_connector()
           .certify                    = nullptr};
 }
 
-std::array<connector, 6> const entries{make_seq_scan_connector(),
-                                       make_parquet_scan_connector(),
-                                       make_read_parquet_connector(),
-                                       make_sirius_read_parquet_connector(),
-                                       make_iceberg_scan_connector(),
-                                       make_sirius_stream_source_connector()};
+auto const entries = std::to_array<connector>({
+  make_seq_scan_connector(),
+  make_parquet_scan_connector(),
+  make_read_parquet_connector(),
+  make_sirius_read_parquet_connector(),
+  make_iceberg_scan_connector(),
+  make_sirius_stream_source_connector(),
+#ifdef __linux__
+  make_paimon_scan_connector(),
+#endif
+});
 
 duckdb::vector<duckdb::TableFunction> copy_functions(duckdb::TableFunctionSet const& functions)
 {
@@ -514,147 +524,8 @@ duckdb::vector<duckdb::TableFunction> reference_functions(std::string const& nam
   return {};
 }
 
-/// Compares a candidate scan against an independently obtained trusted function definition.
-struct verified_callbacks {
-  explicit verified_callbacks(duckdb::TableFunction const& value) : reference(value) {}
-  /// Borrowed trusted definition; it must outlive this comparison object.
-  duckdb::TableFunction const& reference;
+using detail::verified_callbacks;
 
-  template <class Function>
-  bool matches(Function const& candidate,
-               unsigned depth              = 0,
-               bool verified_provider_info = false) const
-  {
-    // Initialization, binding/copy, and optimizer callbacks can change the reader's semantics
-    // even when its scan body is unchanged. Only presentation/profiling callbacks are excluded.
-    return std::tie(reference.function,
-                    reference.bind,
-                    reference.bind_replace,
-                    reference.bind_operator,
-                    reference.init_global,
-                    reference.init_local,
-                    reference.in_out_function,
-                    reference.in_out_function_final,
-                    reference.statistics,
-                    reference.statistics_extended,
-                    reference.dependency,
-                    reference.cardinality,
-                    reference.pushdown_complex_filter,
-                    reference.pushdown_expression,
-                    reference.get_partition_data,
-                    reference.get_bind_info,
-                    reference.get_table_entry,
-                    reference.projection_expression_pushdown,
-                    reference.get_multi_file_reader,
-                    reference.supports_pushdown_type,
-                    reference.supports_pushdown_extract,
-                    reference.get_partition_info,
-                    reference.get_partition_stats,
-                    reference.get_virtual_columns,
-                    reference.get_row_id_columns,
-                    reference.set_scan_order,
-                    reference.serialize,
-                    reference.deserialize,
-                    reference.projection_pushdown,
-                    reference.filter_pushdown,
-                    reference.filter_prune,
-                    reference.sampling_pushdown,
-                    reference.late_materialization,
-                    reference.order_preservation_type,
-                    reference.global_initialization,
-                    reference.GetSignature(),
-                    reference.is_repeatable,
-                    reference.set_partitions_to_scan,
-                    reference.parallelism) == std::tie(candidate.function,
-                                                       candidate.bind,
-                                                       candidate.bind_replace,
-                                                       candidate.bind_operator,
-                                                       candidate.init_global,
-                                                       candidate.init_local,
-                                                       candidate.in_out_function,
-                                                       candidate.in_out_function_final,
-                                                       candidate.statistics,
-                                                       candidate.statistics_extended,
-                                                       candidate.dependency,
-                                                       candidate.cardinality,
-                                                       candidate.pushdown_complex_filter,
-                                                       candidate.pushdown_expression,
-                                                       candidate.get_partition_data,
-                                                       candidate.get_bind_info,
-                                                       candidate.get_table_entry,
-                                                       candidate.projection_expression_pushdown,
-                                                       candidate.get_multi_file_reader,
-                                                       candidate.supports_pushdown_type,
-                                                       candidate.supports_pushdown_extract,
-                                                       candidate.get_partition_info,
-                                                       candidate.get_partition_stats,
-                                                       candidate.get_virtual_columns,
-                                                       candidate.get_row_id_columns,
-                                                       candidate.set_scan_order,
-                                                       candidate.serialize,
-                                                       candidate.deserialize,
-                                                       candidate.projection_pushdown,
-                                                       candidate.filter_pushdown,
-                                                       candidate.filter_prune,
-                                                       candidate.sampling_pushdown,
-                                                       candidate.late_materialization,
-                                                       candidate.order_preservation_type,
-                                                       candidate.global_initialization,
-                                                       candidate.GetSignature(),
-                                                       candidate.is_repeatable,
-                                                       candidate.set_partitions_to_scan,
-                                                       candidate.parallelism) &&
-           (verified_provider_info || matches_info(candidate.function_info.get(), depth));
-  }
-
-  bool matches_info(duckdb::TableFunctionInfo const* candidate, unsigned depth) const
-  {
-    auto const* trusted = reference.function_info.get();
-    if (!trusted || !candidate) return trusted == candidate;
-    // Multi-file callbacks delegate to this nested function and its reader settings.
-    // Unknown info types and recursive wrappers cannot establish independent trust.
-    if (depth >= 2) return false;
-    auto const* left  = dynamic_cast<duckdb::TableFunctionMultiFileInfo const*>(trusted);
-    auto const* right = dynamic_cast<duckdb::TableFunctionMultiFileInfo const*>(candidate);
-    if (!left || !right) return false;
-    auto const& a = left->settings;
-    auto const& b = right->settings;
-    return std::tie(a.glob_input.behavior,
-                    a.glob_input.allow_empty,
-                    a.glob_input.extension,
-                    a.reader_type,
-                    a.maximum_sample_files,
-                    a.sample_files_parameter,
-                    a.sampled_schema_is_union,
-                    a.claim_batch,
-                    a.prepare_batch,
-                    a.finish_batch,
-                    a.supports_read_ahead,
-                    a.schedule_io,
-                    a.prepare_read_ahead,
-                    a.combine_schema,
-                    a.get_file_columns,
-                    a.reuses_local_state,
-                    a.supports_cast_map) == std::tie(b.glob_input.behavior,
-                                                     b.glob_input.allow_empty,
-                                                     b.glob_input.extension,
-                                                     b.reader_type,
-                                                     b.maximum_sample_files,
-                                                     b.sample_files_parameter,
-                                                     b.sampled_schema_is_union,
-                                                     b.claim_batch,
-                                                     b.prepare_batch,
-                                                     b.finish_batch,
-                                                     b.supports_read_ahead,
-                                                     b.schedule_io,
-                                                     b.prepare_read_ahead,
-                                                     b.combine_schema,
-                                                     b.get_file_columns,
-                                                     b.reuses_local_state,
-                                                     b.supports_cast_map) &&
-           verified_callbacks(left->function).matches(right->function, depth + 1);
-  }
-};
 /// Process-wide verification state for one connector, indexed alongside entries.
 /// Catalog entries are checked against this independent reference and never grant trust.
 struct accepted_callbacks {
@@ -695,6 +566,9 @@ class scan_source_extension_callback final : public duckdb::ExtensionCallback {
   void OnExtensionLoaded(duckdb::DatabaseInstance& db, std::string const& name) override
   {
     if (name == "iceberg") initialize_iceberg_callbacks(db);
+#ifdef __linux__
+    if (name == "paimon") initialize_paimon_callbacks(db);
+#endif
   }
 };
 #ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
@@ -758,6 +632,9 @@ void register_scan_source_callbacks(duckdb::DatabaseInstance& db)
   duckdb::DBConfig::GetConfig(db).GetCallbackManager().Register(
     duckdb::make_shared_ptr<scan_source_extension_callback>());
   initialize_iceberg_callbacks(db);
+#ifdef __linux__
+  initialize_paimon_callbacks(db);
+#endif
 }
 
 bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::ClientContext& context)
@@ -806,6 +683,26 @@ lookup_outcome lookup_connector_classified_impl(Function const& function,
 #endif
 
     if (!entry.bind_data_matches(bind)) continue;
+#ifdef __linux__
+    if (registered.function_name == "paimon_scan") {
+      // Per-database owner keeps the DSO and independent definitions alive. Never
+      // copy provider callbacks into the process-wide, host-only reference cache.
+      auto provider = loaded_paimon_provider(duckdb::DatabaseInstance::GetDatabase(context));
+      if (!provider) return {nullptr, lookup_decline::no_trusted_reference};
+      auto catalog_entry =
+        duckdb::Catalog::GetSystemCatalog(context).GetEntry<duckdb::TableFunctionCatalogEntry>(
+          context,
+          DEFAULT_SCHEMA,
+          duckdb::Identifier(entry.function_name),
+          duckdb::OnEntryNotFound::RETURN_NULL);
+      if (!catalog_entry) return {nullptr, lookup_decline::catalog_entry_missing};
+      if (!provider->matches_catalog_binding(function, catalog_entry->functions))
+        return {nullptr, lookup_decline::callback_mismatch};
+      if (entry.verify_binding && !entry.verify_binding(function, bind, context))
+        return {nullptr, lookup_decline::bind_data_mismatch};
+      return {&entry, lookup_decline::none};
+    }
+#endif
     // The catalog's destructor identifies its host without a loader lookup per scan.
     auto const* host = detail::host_code_address(duckdb::Catalog::GetSystemCatalog(context));
     auto& cache      = accepted[i];

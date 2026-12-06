@@ -3,6 +3,7 @@ set(TEST_SOURCES
     test/cpp/output/test_parquet_session.cpp
     test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
+    test/cpp/scan/test_verified_scan_reference.cpp
     test/cpp/scan/test_admitted_arena.cpp
     test/cpp/scan/bench_parquet_footer_cache.cpp
     test/cpp/io/test_parquet_metadata_retention.cpp
@@ -475,4 +476,10 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
   list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_batch_cursor.cpp
        test/cpp/scan/test_paimon_batch_cursor_native.cpp
        test/cpp/scan/test_paimon_planning_admission.cpp)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_read_metadata.cpp
+       test/cpp/scan/test_paimon_metadata_schema.cpp
+       test/cpp/scan/test_paimon_metadata_provider.cpp)
 endif()

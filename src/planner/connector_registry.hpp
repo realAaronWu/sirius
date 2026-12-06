@@ -96,8 +96,12 @@ struct connector {
                          duckdb::ClientContext&) = nullptr;
   // Original semantic binding only: no SQL rebind, inventory discovery or reader
   // state consumption. May also run for a pre-declined scan to retain correspondence.
+  // Schema spans contain all original fields, not the optimized output. They are
+  // borrowed for this callback only; any retained read view must own its copy.
   op::scan::bound_read_view (*capture)(duckdb::BoundTableFunction const&,
                                        duckdb::FunctionData const*,
+                                       std::span<duckdb::LogicalType const> original_types,
+                                       std::span<std::string const> original_names,
                                        duckdb::ClientContext&) = nullptr;
   // Contribute to the single statement admission before lowering any scan.
   std::optional<scan_manager::preparation_request> (*prepare)(op::sirius_physical_table_scan&,

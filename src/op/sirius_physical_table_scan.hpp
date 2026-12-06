@@ -34,6 +34,9 @@ class gpu_ingestible;
 }  // namespace sirius::op::scan
 
 namespace sirius {
+namespace planner {
+struct paimon_scan_binding;
+}
 namespace transparent {
 class read_view_registry;
 }
@@ -91,17 +94,24 @@ class sirius_physical_table_scan : public sirius_physical_operator {
                              duckdb::vector<duckdb::Value> parameters,
                              duckdb::virtual_column_map_t virtual_columns,
                              std::size_t projected_output_count,
-                             duckdb::vector<duckdb::LogicalType> duckdb_types = {});
+                             duckdb::vector<duckdb::LogicalType> duckdb_types          = {},
+                             duckdb::vector<duckdb::LogicalType> duckdb_returned_types = {});
 
   ~sirius_physical_table_scan() override;
 
   std::unique_ptr<scan::iceberg_ingestible_table_info> prepared_iceberg_info;
   std::shared_ptr<scan::gpu_ingestible> prepared_ingestible;
+  // Written only by query-thread certification; read after the verdict phase.
+  // Certification's const scan interface otherwise forces a second provider
+  // capture/schema parse before native preparation.
+  mutable std::shared_ptr<planner::paimon_scan_binding const> certified_paimon;
 
   //! The table function
   duckdb::BoundTableFunction function;
   //! Exact DuckDB output types, including nested child metadata, for the scan contract.
   duckdb::vector<duckdb::LogicalType> duckdb_types;
+  //! Exact full bound schema for connector identity, independently of scan output projection.
+  duckdb::vector<duckdb::LogicalType> duckdb_returned_types;
   //! Bind data of the function
   duckdb::unique_ptr<duckdb::FunctionData> bind_data;
   //! The types of ALL columns that can be returned by the table function

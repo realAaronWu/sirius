@@ -39,6 +39,8 @@ struct arrow_import_binding {
   bool owns_admission = true;
   // A mixed outer scan can supply its own single empty carrier instead.
   bool emit_empty_source = true;
+  // Runs on the source lane before the driver latches EOF. The claim owns the receipt.
+  std::function<void(prepared_visibility const*, scan_manager::unit_key)> validate_eof;
 };
 // Reads serialize through the shared gate. Qualified queues retain up to two
 // independent roots; affine readers hold the gate through final input retirement.
@@ -62,6 +64,9 @@ class arrow_import_ingestible final : public gpu_ingestible {
   ingestible_table_info const& table_info() const noexcept override;
   std::vector<size_t> materialized_column_order() const override;
   materializer_contract_identity materializer() const;
+  bool matches_binding(uint64_t contract,
+                       uint64_t generation,
+                       std::shared_ptr<void const> const& identity) const noexcept;
   bool has_row_filter() const noexcept override;
   filtered_table materialize_metadata_to_table(
     scan_info const&,

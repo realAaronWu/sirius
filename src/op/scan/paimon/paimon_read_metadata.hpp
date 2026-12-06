@@ -15,16 +15,30 @@
  */
 
 #pragma once
-#include <cstdint>
+#include <duckdb/function/table_function.hpp>
+
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
-
+#include <vector>
 namespace sirius::op::scan {
+struct paimon_pruning_atom {
+  std::string op;
+  int32_t field_index;
+  int64_t literal;
+};
 struct paimon_read_metadata {
   std::string path, branch, schema_json;
   int64_t schema_id;
   std::optional<int64_t> snapshot_id;
   std::map<std::string, std::string> options;
+  std::vector<paimon_pruning_atom> pruning;
 };
+// Syntax/shape capture only, not provider authentication or native admission.
+// Unavailable/unknown versions decline; malformed v1 data throws without logging values.
+// An empty snapshot is meaningful only in a successfully validated result.
+// Full schema/field/predicate correspondence is checked separately at certify,
+// before planning. Shape capture alone does not establish an executable read.
+std::optional<paimon_read_metadata> capture_paimon_metadata(duckdb::BindInfo const&);
 }  // namespace sirius::op::scan

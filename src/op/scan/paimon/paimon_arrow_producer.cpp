@@ -19,9 +19,11 @@
 #include "op/scan/arrow/arrow_input_copy.hpp"
 #include "transparent/replay_admission.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -31,6 +33,71 @@
 namespace sirius::op::scan {
 namespace sm = scan_manager;
 namespace {
+// Admission reserves one separately rounded block for a receipt. The bound is
+// enforced on the allocate_shared rebind, including its implementation-specific
+// control block and our charged owner prefix.
+constexpr size_t receipt_limit = 256;
+
+uint64_t next_attempt()
+{
+  static std::atomic<uint64_t> counter{0};
+  auto id = counter.load(std::memory_order_relaxed);
+  for (;;) {
+    if (id == UINT64_MAX) throw std::overflow_error("Paimon attempt identity exhausted");
+    if (counter.compare_exchange_weak(id, id + 1, std::memory_order_relaxed)) return id + 1;
+  }
+}
+
+template <class T>
+class receipt_allocator {
+ public:
+  using value_type = T;
+  explicit receipt_allocator(sm::charging_allocator allocator) : allocator_(std::move(allocator)) {}
+  template <class U>
+  receipt_allocator(receipt_allocator<U> const& other) noexcept : allocator_(other.allocator_)
+  {
+  }
+
+  // Every rebound allocator can reclaim a block using only its embedded owner.
+  template <class U>
+  bool operator==(receipt_allocator<U> const&) const noexcept
+  {
+    return true;
+  }
+
+  T* allocate(size_t n)
+  {
+    if (n > (receipt_limit - offset) / sizeof(T))
+      throw sm::preparation_resource_error("Paimon receipt exceeds its control bound", true);
+    auto block = allocator_.allocate(offset + n * sizeof(T));
+    auto* data = block.data();
+    if (reinterpret_cast<uintptr_t>(data) % alignment)
+      throw std::logic_error("Paimon receipt backing is misaligned");
+    // The prefix owns the physical storage, independently of the allocator's
+    // (weak) admission reference. It stays live through the final weak release.
+    std::construct_at(reinterpret_cast<sm::charged_block*>(data), std::move(block));
+    return reinterpret_cast<T*>(data + offset);
+  }
+
+  void deallocate(T* pointer, size_t) noexcept
+  {
+    // Recover the original backing address without pointer arithmetic outside
+    // the rebound control object. Supported HOST addresses fit uintptr_t.
+    auto const origin = reinterpret_cast<uintptr_t>(pointer) - offset;
+    auto* owner       = reinterpret_cast<sm::charged_block*>(origin);
+    auto block        = std::move(*owner);
+    std::destroy_at(owner);
+  }
+
+ private:
+  template <class>
+  friend class receipt_allocator;
+  static constexpr auto alignment = std::max(alignof(T), alignof(sm::charged_block));
+  static constexpr auto offset =
+    (sizeof(sm::charged_block) + alignment - 1) / alignment * alignment;
+  static_assert(offset < receipt_limit);
+  sm::charging_allocator allocator_;
+};
 uint64_t copy_charge(arrow_copy_limits const& limits)
 {
   if (limits.max_copy_bytes > UINT64_MAX - 15)
@@ -101,6 +168,8 @@ struct paimon_arrow_producer::impl {
   mutable std::mutex cancel_mutex;
   std::optional<std::stop_token> attempt_stop;
   std::atomic<stop_origin> interruption{stop_origin::none};
+  uint64_t attempt              = 0;
+  bool require_attempt_receipts = false;
   bool opened = false, eof = false, closed = false;
 
   void bind_stop(std::stop_token stop)
@@ -147,7 +216,8 @@ struct paimon_arrow_producer::impl {
 };
 paimon_arrow_producer::paimon_arrow_producer(materialization_program program,
                                              arrow_copy_limits bounds,
-                                             read_factory open)
+                                             read_factory open,
+                                             bool require_attempt_receipts)
   : impl_(std::make_unique<impl>())
 {
   if (!program.contract || !program.generation || !program.input_types || !open ||
@@ -158,9 +228,10 @@ paimon_arrow_producer::paimon_arrow_producer(materialization_program program,
   if (program.arrow_schema)
     throw std::invalid_argument("Paimon producer does not supply an Arrow source profile");
   (void)copy_charge(bounds);
-  impl_->program = std::move(program);
-  impl_->bounds  = bounds;
-  impl_->open    = std::move(open);
+  impl_->program                  = std::move(program);
+  impl_->bounds                   = bounds;
+  impl_->open                     = std::move(open);
+  impl_->require_attempt_receipts = require_attempt_receipts;
 }
 paimon_arrow_producer::~paimon_arrow_producer() = default;
 sm::preparation_execution_domain paimon_arrow_producer::execution_domain() const noexcept
@@ -169,7 +240,9 @@ sm::preparation_execution_domain paimon_arrow_producer::execution_domain() const
 }
 arrow_producer_limits paimon_arrow_producer::limits() const
 {
-  return {impl_->bounds.max_rows, {{copy_charge(impl_->bounds)}, 0}};
+  arrow_producer_limits result{impl_->bounds.max_rows, {{copy_charge(impl_->bounds)}, 0}};
+  if (impl_->require_attempt_receipts) result.envelope.temporary.push_back(receipt_limit);
+  return result;
 }
 void paimon_arrow_producer::preflight() {}
 arrow_readiness paimon_arrow_producer::readiness() const noexcept { return arrow_readiness::ready; }
@@ -192,10 +265,27 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
       impl_->cursor = impl_->open(impl_->bounds.max_rows, stop);
       impl_->check_stop(stop);
       if (!impl_->cursor) {
+        if (impl_->require_attempt_receipts)
+          throw std::runtime_error("Paimon factory returned no cursor");
         impl_->eof = true;
         return arrow_end_of_stream{};
       }
+      if (impl_->require_attempt_receipts) {
+        if (!impl_->cursor->empty_at_open() && !impl_->cursor->planned_snapshot())
+          throw std::runtime_error("Paimon cursor has no verified plan snapshot");
+        impl_->attempt = next_attempt();
+      }
     }
+    auto receipt = [&](paimon_read_event event, int64_t rows) {
+      return std::allocate_shared<paimon_read_provenance const>(
+        receipt_allocator<paimon_read_provenance>{admitted.allocator},
+        impl_->attempt,
+        impl_->cursor->planned_snapshot(),
+        admitted.key,
+        impl_->program.generation,
+        event,
+        rows);
+    };
     std::shared_ptr<owned_arrow_batch> output;
     bool data = impl_->cursor->consume(
       stop, impl_->bounds.max_rows, [&](ArrowSchema const& schema, ArrowArray const& array) {
@@ -204,10 +294,23 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
       });
     impl_->check_stop(stop);
     if (!data) {
+      if (!impl_->require_attempt_receipts) {
+        impl_->eof = true;
+        return arrow_end_of_stream{};
+      }
+      auto event = paimon_read_event::reader_eof;
+      if (impl_->cursor->empty_at_open())
+        event = impl_->cursor->planned_snapshot() ? paimon_read_event::empty_plan
+                                                  : paimon_read_event::empty_at_bind;
+      auto end = receipt(event, 0);
+      impl_->check_stop(stop);
       impl_->eof = true;
-      return arrow_end_of_stream{};
+      return arrow_end_of_stream{std::move(end)};
     }
-    return produced_arrow_input{std::move(output), {}};
+    if (!impl_->require_attempt_receipts) return produced_arrow_input{std::move(output), {}};
+    auto provenance = receipt(paimon_read_event::batch, output->row_count());
+    impl_->check_stop(stop);
+    return produced_arrow_input{std::move(output), std::move(provenance)};
   } catch (std::system_error const& error) {
     impl_->failure = std::current_exception();
     // A cursor or factory can observe the token after an explicit cancellation

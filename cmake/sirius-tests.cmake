@@ -42,6 +42,10 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
   )
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(cmake/sirius-paimon-metadata-tests.cmake)
+endif()
+
 # Compile the public API test separately so engine tests remain C++20.
 add_library(
   sirius_public_api_test OBJECT test/cpp/config/test_context_config.cpp

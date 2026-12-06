@@ -23,6 +23,7 @@
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/multi_file_list.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
+#include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
@@ -42,6 +43,13 @@ bool plan_source_policy::reads_sirius_owned_s3() const noexcept
     return scan.source == byte_source_class::sirius_owned_s3;
   });
 }
+bool plan_source_policy::has_retained_paimon() const
+{
+  return std::any_of(scans.begin(), scans.end(), [](auto const& scan) {
+    return !scan.permits_cpu_replay &&
+           duckdb::StringUtil::CIEquals(scan.function_name, "paimon_scan");
+  });
+}
 std::string plan_source_policy::reason() const
 {
   for (auto const& scan : scans) {
@@ -51,44 +59,6 @@ std::string plan_source_policy::reason() const
 }
 
 namespace {
-scan_source_policy classify(duckdb::BoundTableFunction const& function,
-                            duckdb::FunctionData const* bind,
-                            duckdb::ClientContext& context)
-{
-  scan_source_policy result{
-    function.GetName().GetIdentifierName(), byte_source_class::unclassified, true, ""};
-  auto const* entry = planner::lookup_connector(function, bind, context);
-  if (entry) {
-    result.source             = entry->byte_source;
-    result.permits_cpu_replay = entry->permits_cpu_replay;
-    if (result.source == byte_source_class::stream)
-      result.reason = "stream source has no CPU body";
-    else if (result.source == byte_source_class::sirius_owned_s3)
-      result.reason = "S3 CPU fallback is not supported";
-    else if (!result.permits_cpu_replay)
-      result.reason = "connector policy forbids CPU replay";
-  }
-  if (auto const* files = dynamic_cast<duckdb::MultiFileBindData const*>(bind)) {
-    if (!files->file_list) throw std::runtime_error("Missing bound file list");
-    // A registered entry keeps its declared policy; the bound file list can only restrict it.
-    // Without an entry the file list is the only classification available.
-    if (!entry) {
-      result.source             = byte_source_class::local_file;
-      result.permits_cpu_replay = true;
-    }
-    for (auto const& file : files->file_list->Files()) {
-      auto const& path = file.path;
-      if (path.size() > 5 && (path[0] == 's' || path[0] == 'S') && path[1] == '3' &&
-          path[2] == ':' && path[3] == '/' && path[4] == '/') {
-        result.source             = byte_source_class::sirius_owned_s3;
-        result.permits_cpu_replay = false;
-        result.reason             = "S3 CPU fallback is not supported";
-        break;
-      }
-    }
-  }
-  return result;
-}
 // Keep discovering siblings so an incomplete node cannot hide another source's S3 veto.
 template <class F>
 void discover(plan_source_policy& policy, F&& operation)
@@ -103,6 +73,67 @@ void discover(plan_source_policy& policy, F&& operation)
   }
 }
 
+scan_source_policy classify(duckdb::BoundTableFunction const& function,
+                            duckdb::FunctionData const* bind,
+                            duckdb::ClientContext& context,
+                            plan_source_policy& policy)
+{
+  scan_source_policy result{
+    function.GetName().GetIdentifierName(), byte_source_class::unclassified, true, ""};
+  planner::connector const* entry = nullptr;
+  auto lookup       = [&] { entry = planner::lookup_connector(function, bind, context); };
+  bool const paimon = function.GetName() == "paimon_scan";
+  if (paimon) {
+    // Preserve the known veto even if provider discovery fails. Other sources
+    // still follow the outer discovery handler.
+    discover(policy, lookup);
+  } else {
+    lookup();
+  }
+  if (!entry && paimon) {
+    // The name grants no trust or I/O classification. It can only retain the
+    // conservative replay veto when the provider cannot be authenticated.
+    result.permits_cpu_replay = false;
+    result.reason             = "Paimon source verification is unavailable";
+  }
+  if (entry) {
+    result.source             = entry->byte_source;
+    result.permits_cpu_replay = entry->permits_cpu_replay;
+    if (result.source == byte_source_class::stream)
+      result.reason = "stream source has no CPU body";
+    else if (result.source == byte_source_class::sirius_owned_s3)
+      result.reason = "S3 CPU fallback is not supported";
+    else if (!result.permits_cpu_replay)
+      result.reason = "connector policy forbids CPU replay";
+    // The native provider owns its I/O; a URI spelling does not transfer it to
+    // the Sirius Parquet/S3 reader or grant a CPU replay route.
+    if (result.source == byte_source_class::native_reader) return result;
+  }
+  if (auto const* files = dynamic_cast<duckdb::MultiFileBindData const*>(bind)) {
+    auto inspect_files = [&] {
+      if (!files->file_list) throw std::runtime_error("Missing bound file list");
+      // Keep the declared classification or retained Paimon veto. An actual
+      // file inventory can independently show that Sirius owns S3 I/O.
+      if (!entry && !paimon) result.source = byte_source_class::local_file;
+      for (auto const& file : files->file_list->Files()) {
+        auto const& path = file.path;
+        if (path.size() > 5 && (path[0] == 's' || path[0] == 'S') && path[1] == '3' &&
+            path[2] == ':' && path[3] == '/' && path[4] == '/') {
+          result.source             = byte_source_class::sirius_owned_s3;
+          result.permits_cpu_replay = false;
+          result.reason             = "S3 CPU fallback is not supported";
+          break;
+        }
+      }
+    };
+    if (paimon) {
+      discover(policy, inspect_files);
+    } else {
+      inspect_files();
+    }
+  }
+  return result;
+}
 void walk(duckdb::LogicalOperator const& node,
           duckdb::ClientContext& context,
           plan_source_policy& policy)
@@ -110,7 +141,7 @@ void walk(duckdb::LogicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
       auto const& get = node.Cast<duckdb::LogicalGet>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      policy.scans.push_back(classify(get.function, get.bind_data.get(), context, policy));
     }
   });
   for (auto const& child : node.children) {
@@ -125,7 +156,7 @@ void walk(duckdb::PhysicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
       auto const& get = node.Cast<duckdb::PhysicalTableScan>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      policy.scans.push_back(classify(get.function, get.bind_data.get(), context, policy));
     }
   });
   discover(policy, [&] {

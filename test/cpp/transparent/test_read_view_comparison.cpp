@@ -169,6 +169,28 @@ TEST_CASE("Replan without logical originals preserves the single-scan shortcut",
   CHECK(single.reason.empty());
 }
 
+TEST_CASE("Required logical read view must match a single-scan replan", "[transparent][read_view]")
+{
+  auto candidate_view = view("same.parquet");
+  std::vector<bound_read_view> physical{*candidate_view};
+  read_view_registry candidate;
+  allocate_scan_contract(candidate, std::nullopt, 1, 1, candidate_view, {}, {}, {}, {}, 91);
+  CHECK_FALSE(
+    compare_read_views(candidate_origin::replan, nullptr, physical, candidate, true).equal);
+
+  logical_bound_read_view_capture logical;
+  logical.views.push_back({10, *view("different.parquet")});
+  auto mismatch = compare_read_views(candidate_origin::replan, &logical, physical, candidate, true);
+  CHECK_FALSE(mismatch.equal);
+  CHECK(mismatch.reason == "binding_mismatch");
+  CHECK(compare_read_views(candidate_origin::replan, &logical, physical, candidate).equal);
+
+  logical.views.front().view = *view("same.parquet");
+  auto equal = compare_read_views(candidate_origin::replan, &logical, physical, candidate, true);
+  CHECK(equal.equal);
+  CHECK(equal.correspondence == "single");
+}
+
 TEST_CASE("Multi-scan correspondence pairs independent identities by table index",
           "[transparent][read_view][iceberg_multiscan]")
 {
@@ -546,7 +568,11 @@ TEST_CASE("Correspondence preserves a recorded scan refusal", "[transparent][rea
   result.semantic_columns = {true, false};
   auto invalid            = result;
   invalid.verdict         = eligibility_verdict::incomplete;
-  CHECK_THROWS_AS(registry.record_verdict(contract, invalid), std::logic_error);
+  for (auto reason :
+       {verdict_reason::iceberg_equality_deletes, verdict_reason::provider_admission_refused}) {
+    invalid.reason = reason;
+    CHECK_THROWS_AS(registry.record_verdict(contract, invalid), std::logic_error);
+  }
   registry.record_verdict(contract, result);
   CHECK_THROWS_AS(registry.record_verdict(contract, result), std::logic_error);
 

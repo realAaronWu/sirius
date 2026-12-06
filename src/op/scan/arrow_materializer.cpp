@@ -201,6 +201,24 @@ void normalize_columns(normalized_batch& batch,
       auto const* bits = static_cast<uint8_t const*>(child.buffers[1]);
       for (int64_t row = 0; row < array.length; ++row)
         column.values[row] = (bits[(begin + row) / 8] >> ((begin + row) % 8)) & 1U;
+    } else if (detail::is_arrow_narrow_decimal(types[i])) {
+      auto width = cudf::size_of(types[i]);
+      column.values.resize(static_cast<size_t>(array.length) * width, 0);
+      for (int64_t row = 0; row < array.length; ++row) {
+        if (validity && !(validity[(begin + row) / 8] & (1U << ((begin + row) % 8)))) continue;
+        __int128_t value;
+        std::memcpy(&value,
+                    static_cast<uint8_t const*>(child.buffers[1]) + (begin + row) * sizeof(value),
+                    sizeof(value));
+        // Flat validation checked coefficients against the exact declared precision.
+        if (types[i].id() == cudf::type_id::DECIMAL32) {
+          auto narrowed = static_cast<int32_t>(value);
+          std::memcpy(column.values.data() + row * width, &narrowed, sizeof(narrowed));
+        } else {
+          auto narrowed = static_cast<int64_t>(value);
+          std::memcpy(column.values.data() + row * width, &narrowed, sizeof(narrowed));
+        }
+      }
     } else if (array.length) {
       column.source =
         static_cast<uint8_t const*>(child.buffers[1]) + begin * cudf::size_of(types[i]);
@@ -608,6 +626,7 @@ std::size_t arrow_import_staging_bytes(ArrowArray const& array,
   for (auto type : types) {
     if (type.id() == cudf::type_id::STRING) add((rows + 1) * sizeof(int32_t));
     if (type.id() == cudf::type_id::BOOL8) add(rows);
+    if (detail::is_arrow_narrow_decimal(type)) add(checked_mul(rows, cudf::size_of(type)));
     add(mask_bytes(rows));
   }
   return total;
@@ -677,15 +696,19 @@ void owned_arrow_batch::validate_for(materialization_program const& program) con
     throw transparent::arrow_schema_drift_error("qualified input has no bound storage schema");
   }
   auto types = input_types();
-  if (!program.input_types || types != *program.input_types)
+  if (!program.input_types || types.size() != program.input_types->size())
     throw transparent::arrow_schema_drift_error("Arrow schema does not match its bound program");
   for (std::size_t i = 0; i < types.size(); ++i) {
+    auto const bound = program.input_types->at(i);
+    if (source ? types[i] != bound : !detail::arrow_host_type_matches(types[i], bound))
+      throw transparent::arrow_schema_drift_error("Arrow schema does not match its bound program");
     if (types[i].id() != cudf::type_id::DECIMAL128) continue;
     int precision = 0;
     std::string_view format(schema.children[i]->format);
     (void)std::from_chars(format.data() + 2, format.data() + format.size(), precision);
     if (program.decimal_precisions.size() != types.size() ||
-        program.decimal_precisions[i] != precision)
+        program.decimal_precisions[i] != precision ||
+        !detail::arrow_decimal_precision_fits(precision, bound))
       throw transparent::arrow_schema_drift_error(
         "Arrow decimal precision does not match its bound program");
   }
