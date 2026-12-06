@@ -37,6 +37,7 @@
 #include <paimon/table/source/table_scan.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -166,6 +167,44 @@ void check_data_table_path(std::string_view path)
     throw std::invalid_argument("Paimon native read requires an ordinary main-branch table");
 }
 
+bool manifest_basename(std::string_view name)
+{
+  constexpr std::string_view prefix = "manifest-";
+  return name.starts_with(prefix) && name.size() > prefix.size() &&
+         name.find_first_of(std::string_view("/\0", 2)) == name.npos;
+}
+
+paimon::Result<std::array<std::string, 2>> snapshot_manifest_lists(paimon::Bytes const& bytes)
+{
+  using namespace duckdb_yyjson;
+  std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+    yyjson_read(bytes.data(), bytes.size(), 0), yyjson_doc_free);
+  auto* root = doc ? yyjson_doc_get_root(doc.get()) : nullptr;
+  if (!yyjson_is_obj(root)) return paimon::Status::IOError("Invalid Paimon planning snapshot JSON");
+  constexpr std::array keys{std::string_view("baseManifestList"),
+                            std::string_view("deltaManifestList")};
+  std::array<std::string, 2> names;
+  size_t index, count;
+  yyjson_val *key, *value;
+  yyjson_obj_foreach(root, index, count, key, value)
+  {
+    std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
+    auto found = std::find(keys.begin(), keys.end(), name);
+    if (found == keys.end()) continue;
+    auto& entry = names[static_cast<size_t>(found - keys.begin())];
+    if (!entry.empty() || !yyjson_is_str(value))
+      return paimon::Status::IOError(
+        "Invalid or duplicate Paimon planning manifest list reference");
+    std::string_view basename(yyjson_get_str(value), yyjson_get_len(value));
+    if (!manifest_basename(basename))
+      return paimon::Status::IOError("Invalid Paimon planning manifest list basename");
+    entry = basename;
+  }
+  if (names[0].empty() || names[1].empty())
+    return paimon::Status::IOError("Missing Paimon planning manifest list reference");
+  return names;
+}
+
 paimon::Status check_quota(char const* name, uint64_t used, uint64_t next, uint64_t limit)
 {
   if (next <= limit - used) return paimon::Status::OK();
@@ -201,6 +240,43 @@ class planning_io_state {
     }
     if (admission_failed_) return *earlier_failure_;
     return paimon::Status::OK();
+  }
+
+  paimon::Status bind_manifest_lists(std::array<std::string, 2> names)
+  {
+    std::lock_guard lock(mutex_);
+    if (manifest_lists_ && *manifest_lists_ != names)
+      return paimon::Status::IOError("Paimon planning snapshot changed its manifest lists");
+    manifest_lists_ = std::move(names);
+    return paimon::Status::OK();
+  }
+
+  paimon::Result<bool> manifest_is_list(std::string_view name)
+  {
+    std::lock_guard lock(mutex_);
+    if (!manifest_lists_)
+      return paimon::Status::IOError("Paimon opened a manifest before its bound snapshot");
+    bool matches = false;
+    for (size_t i = 0; i < manifest_lists_->size(); ++i) {
+      if ((*manifest_lists_)[i] != name) continue;
+      matches = true;
+      if (!list_opened_[i]) {
+        list_opened_[i] = true;
+        return true;
+      }
+    }
+    if (matches) return paimon::Status::IOError("Paimon reused a bound manifest list as an entry");
+    if (!list_opened_[0] || !list_opened_[1])
+      return paimon::Status::IOError("Paimon opened an entry before both bound manifest lists");
+    return false;
+  }
+
+  void verify_manifest_lists() const
+  {
+    if (!limits) return;
+    std::lock_guard lock(mutex_);
+    if (!list_opened_[0] || !list_opened_[1])
+      throw std::runtime_error("Paimon plan did not use both admitted manifest lists");
   }
 
   paimon::Status reserve_bytes(uint64_t bytes)
@@ -287,6 +363,8 @@ class planning_io_state {
   uint64_t manifest_bytes_ = 0;
   uint64_t list_rows_      = 0;
   uint64_t entry_rows_     = 0;
+  std::optional<std::array<std::string, 2>> manifest_lists_;
+  std::array<bool, 2> list_opened_{};
   std::optional<paimon::Status> earlier_failure_;
 };
 
@@ -357,9 +435,9 @@ class planning_input_stream final : public paimon::InputStream {
 };
 
 // The outer planning stream retains the pool through planning_io_state.
-class admitted_manifest_stream final : public paimon::ByteArrayInputStream {
+class admitted_planning_stream final : public paimon::ByteArrayInputStream {
  public:
-  admitted_manifest_stream(paimon::pooled_unique_ptr<paimon::Bytes> bytes, std::string path)
+  admitted_planning_stream(paimon::pooled_unique_ptr<paimon::Bytes> bytes, std::string path)
     : ByteArrayInputStream(bytes->data(), static_cast<int64_t>(bytes->size())),
       bytes_(std::move(bytes)),
       path_(std::move(path))
@@ -375,8 +453,13 @@ class admitted_manifest_stream final : public paimon::ByteArrayInputStream {
 
 class planning_filesystem final : public paimon::FileSystem {
  public:
-  planning_filesystem(std::shared_ptr<planning_io_state> state, std::filesystem::path table)
-    : state_(std::move(state)), table_(std::move(table)), snapshot_dir_(table_ / "snapshot")
+  planning_filesystem(std::shared_ptr<planning_io_state> state,
+                      std::filesystem::path table,
+                      int64_t snapshot)
+    : state_(std::move(state)),
+      table_(std::move(table)),
+      snapshot_dir_(table_ / "snapshot"),
+      snapshot_file_(snapshot_dir_ / ("snapshot-" + std::to_string(snapshot)))
   {
   }
 
@@ -420,46 +503,56 @@ class planning_filesystem final : public paimon::FileSystem {
   paimon::Status Delete(std::string const&, bool) const override { return read_only(); }
 
   void check_control() const { state_->check_io_refusal(); }
+  void verify_manifest_lists() const { state_->verify_manifest_lists(); }
 
  private:
   // An uncovered Open could let the stock SDK decode unadmitted metadata.
-  enum class metadata_file { other, manifest_list, manifest_entry, unknown };
+  enum class metadata_file { other, snapshot, manifest, unknown };
 
   metadata_file classify(std::string const& path) const
   {
     std::filesystem::path const file(path);
-    if (file != file.lexically_normal()) return metadata_file::unknown;
-    auto const parent = file.parent_path();
-    auto const name   = file.filename().native();
-    auto numbered     = [&](std::string_view prefix) {
-      std::string_view suffix(name);
-      if (!suffix.starts_with(prefix)) return false;
-      suffix.remove_prefix(prefix.size());
-      return !suffix.empty() && suffix.find_first_not_of("0123456789") == suffix.npos;
-    };
-    if (parent == snapshot_dir_ && (is_hint(path) || numbered("snapshot-")))
-      return metadata_file::other;
-    if (parent == table_ / "schema" && numbered("schema-")) return metadata_file::other;
-    if (parent != table_ / "manifest") return metadata_file::unknown;
-    constexpr std::string_view list_prefix  = "manifest-list-";
-    constexpr std::string_view entry_prefix = "manifest-";
-    if (name.starts_with(list_prefix))
-      return name.size() > list_prefix.size() ? metadata_file::manifest_list
-                                              : metadata_file::unknown;
-    if (name.starts_with(entry_prefix) && name.size() > entry_prefix.size())
-      return metadata_file::manifest_entry;
+    if (path.find('\0') != path.npos || file != file.lexically_normal())
+      return metadata_file::unknown;
+    if (file == snapshot_file_) return metadata_file::snapshot;
+    if (is_hint(path)) return metadata_file::other;
+    auto const parent   = file.parent_path();
+    auto const basename = file.filename().native();
+    std::string_view name(basename);
+    if (parent == table_ / "schema" && name.starts_with("schema-")) {
+      name.remove_prefix(7);
+      if (!name.empty() && name.find_first_not_of("0123456789") == name.npos)
+        return metadata_file::other;
+    }
+    if (parent == table_ / "manifest" && manifest_basename(name)) return metadata_file::manifest;
     return metadata_file::unknown;
   }
 
-  paimon::Result<std::unique_ptr<paimon::InputStream>> admit_manifest(paimon::InputStream& source,
-                                                                      std::string const& path,
-                                                                      bool list) const
+  paimon::Result<int64_t> opened_length(paimon::InputStream& source) const
   {
-    PAIMON_ASSIGN_OR_RAISE(auto length, state_->run([&] { return source.Length(); }));
+    // LocalInputStream::Length stats the pathname. Seek/Tell consults the open
+    // object even if the path now points at a different inode.
+    PAIMON_RETURN_NOT_OK(
+      state_->run([&] { return source.Seek(0, paimon::SeekOrigin::FS_SEEK_END); }));
+    return state_->run([&] { return source.GetPos(); });
+  }
+
+  paimon::Result<paimon::pooled_unique_ptr<paimon::Bytes>> buffer_metadata(
+    paimon::InputStream& source, metadata_file kind) const
+  {
+    PAIMON_ASSIGN_OR_RAISE(auto length, opened_length(source));
     if (length <= 0 || static_cast<uint64_t>(length) > std::numeric_limits<size_t>::max())
-      return paimon::Status::IOError("Invalid Paimon planning manifest length");
-    PAIMON_RETURN_NOT_OK(state_->before_io());
-    PAIMON_RETURN_NOT_OK(state_->reserve_bytes(static_cast<uint64_t>(length)));
+      return paimon::Status::IOError("Invalid Paimon planning metadata length");
+    PAIMON_RETURN_NOT_OK(
+      state_->run([&] { return source.Seek(0, paimon::SeekOrigin::FS_SEEK_SET); }));
+    if (kind == metadata_file::snapshot) {
+      PAIMON_RETURN_NOT_OK(check_quota("max_snapshot_bytes",
+                                       0,
+                                       static_cast<uint64_t>(length),
+                                       state_->limits->max_snapshot_bytes));
+    } else {
+      PAIMON_RETURN_NOT_OK(state_->reserve_bytes(static_cast<uint64_t>(length)));
+    }
     auto bytes = paimon::Bytes::AllocateBytes(static_cast<size_t>(length), state_->pool.get());
     constexpr int64_t read_chunk = 64 * 1024;
     int64_t offset               = 0;
@@ -468,21 +561,34 @@ class planning_filesystem final : public paimon::FileSystem {
       PAIMON_ASSIGN_OR_RAISE(
         auto read, state_->run([&] { return source.Read(bytes->data() + offset, chunk); }));
       if (read <= 0 || read > chunk)
-        return paimon::Status::IOError("Paimon planning manifest length changed during read");
+        return paimon::Status::IOError("Paimon planning metadata length changed during read");
       offset += read;
     }
-    // LocalInputStream requires exact reads. Recheck length without probing
-    // past EOF. The SDK consumes this buffer even if the path later changes.
-    PAIMON_ASSIGN_OR_RAISE(auto final_length, state_->run([&] { return source.Length(); }));
+    PAIMON_ASSIGN_OR_RAISE(auto final_length, opened_length(source));
     if (final_length != length)
-      return paimon::Status::IOError("Paimon planning manifest length changed during read");
+      return paimon::Status::IOError("Paimon planning metadata length changed during read");
     PAIMON_RETURN_NOT_OK(source.Close());
-    detail::avro_manifest_frames frames({bytes->data(), bytes->size()});
-    PAIMON_ASSIGN_OR_RAISE(auto counts, frames.inspect([&] { return state_->before_io(); }));
+    return bytes;
+  }
+
+  paimon::Result<std::unique_ptr<paimon::InputStream>> admit_metadata(paimon::InputStream& source,
+                                                                      std::string const& path,
+                                                                      metadata_file kind,
+                                                                      bool list) const
+  {
+    PAIMON_ASSIGN_OR_RAISE(auto bytes, buffer_metadata(source, kind));
     PAIMON_RETURN_NOT_OK(state_->before_io());
-    PAIMON_RETURN_NOT_OK(state_->reserve_rows(list, counts));
+    if (kind == metadata_file::snapshot) {
+      PAIMON_ASSIGN_OR_RAISE(auto names, snapshot_manifest_lists(*bytes));
+      PAIMON_RETURN_NOT_OK(state_->bind_manifest_lists(std::move(names)));
+    } else {
+      detail::avro_manifest_frames frames({bytes->data(), bytes->size()});
+      PAIMON_ASSIGN_OR_RAISE(auto counts, frames.inspect([&] { return state_->before_io(); }));
+      PAIMON_RETURN_NOT_OK(state_->reserve_rows(list, counts));
+    }
+    PAIMON_RETURN_NOT_OK(state_->before_io());
     return std::unique_ptr<paimon::InputStream>(
-      std::make_unique<admitted_manifest_stream>(std::move(bytes), path));
+      std::make_unique<admitted_planning_stream>(std::move(bytes), path));
   }
 
   paimon::Status reject_admission(paimon::Status status) const
@@ -510,19 +616,26 @@ class planning_filesystem final : public paimon::FileSystem {
       return reject_admission(
         paimon::Status::NotImplemented("Unrecognized metadata path in limited Paimon planning"));
     }
-    bool const manifest       = kind != metadata_file::other;
-    bool const record_failure = !is_hint(path);
-    auto opened               = state_->run(std::forward<Operation>(next), record_failure);
-    if (!opened.ok()) return manifest ? reject_admission(opened.status()) : opened.status();
+    bool list = false;
+    if (kind == metadata_file::manifest) {
+      PAIMON_RETURN_NOT_OK(state_->before_io());
+      auto role = state_->manifest_is_list(std::filesystem::path(path).filename().native());
+      if (!role.ok()) return reject_admission(role.status());
+      list = role.value();
+    }
+    bool const limited_metadata = kind != metadata_file::other;
+    bool const record_failure   = !is_hint(path);
+    auto opened                 = state_->run(std::forward<Operation>(next), record_failure);
+    if (!opened.ok()) return limited_metadata ? reject_admission(opened.status()) : opened.status();
     auto stream = std::move(opened).value();
     if (!stream) {
       auto status = paimon::Status::IOError("Paimon returned an empty input stream");
-      if (manifest) return reject_admission(std::move(status));
+      if (limited_metadata) return reject_admission(std::move(status));
       if (record_failure) state_->observe(status);
       return status;
     }
-    if (manifest) {
-      auto admitted = admit_manifest(*stream, path, kind == metadata_file::manifest_list);
+    if (limited_metadata) {
+      auto admitted = admit_metadata(*stream, path, kind, list);
       if (!admitted.ok()) return reject_admission(admitted.status());
       stream = std::move(admitted).value();
     }
@@ -538,6 +651,7 @@ class planning_filesystem final : public paimon::FileSystem {
   std::shared_ptr<planning_io_state> state_;
   std::filesystem::path table_;
   std::filesystem::path snapshot_dir_;
+  std::filesystem::path snapshot_file_;
 };
 
 template <class Call>
@@ -627,8 +741,8 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
                                             stop,
                                             limited ? owners->environment.pool : nullptr,
                                             owners->environment.planning_limits);
-      planning_fs =
-        std::make_shared<planning_filesystem>(std::move(planning_state), std::move(table));
+      planning_fs = std::make_shared<planning_filesystem>(
+        std::move(planning_state), std::move(table), *metadata.snapshot_id);
       scan.WithFileSystem(planning_fs);
     }
     auto context = detail::checked_paimon_call(pool_probe, [&] {
@@ -648,6 +762,7 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
         return with_planning_control(planning_fs, [&] { return owners->scan->CreatePlan(); });
       },
       detail::paimon_status_encoding::allocation_may_be_invalid);
+    if (planning_fs) planning_fs->verify_manifest_lists();
     planned_snapshot = owners->plan->SnapshotId();
     if (planned_snapshot != metadata.snapshot_id)
       throw std::runtime_error("Paimon plan changed the retained snapshot");

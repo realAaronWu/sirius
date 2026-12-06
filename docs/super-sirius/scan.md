@@ -1100,8 +1100,9 @@ selected SDK error is classified at the planning boundary.
 The native environment can supply a planning limit bundle for local Avro
 metadata with manifest caching disabled. The planner charges list rows, entry
 rows, and single-file and cumulative input bytes before handing admitted buffers
-to the SDK. It also checks the output size declared by each Zstd frame. Each
-open is charged, including a repeated open of the same file. The limited path
+to the SDK. A separate byte cap applies to the numbered snapshot. Sirius uses the
+snapshot's checked bytes to identify both manifest lists and charges each
+reference. It also checks the output size declared by each Zstd frame. The limited path
 accepts uncompressed blocks and a single Zstd frame with known content size per
 compressed block. The read context uses the original filesystem.
 

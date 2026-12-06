@@ -36,6 +36,7 @@ struct paimon_planning_limits {
   uint64_t max_manifest_bytes           = 0;
   uint64_t max_manifest_file_bytes      = 0;
   uint64_t max_block_decompressed_bytes = 0;
+  uint64_t max_snapshot_bytes           = 0;
 };
 
 struct paimon_native_environment {

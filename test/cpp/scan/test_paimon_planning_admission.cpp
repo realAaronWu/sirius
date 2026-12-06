@@ -49,7 +49,7 @@ struct planning_test {
   std::shared_ptr<detail::paimon_admitted_pool> pool;
   paimon_read_metadata metadata;
   std::shared_ptr<counted_parquet_filesystem> filesystem;
-  paimon_planning_limits limits{4, 4, 11822, 2352, 276};
+  paimon_planning_limits limits{4, 4, 11822, 2352, 276, 4096};
   unsigned data_opens         = 0;
   unsigned entry_opens        = 0;
   unsigned list_opens         = 0;
@@ -231,7 +231,7 @@ TEST_CASE("Paimon refuses planning pressure before reading data files",
       extended = true;
     };
     CHECK_THROWS_WITH(read.open(),
-                      Catch::Matchers::ContainsSubstring("manifest length changed during read"));
+                      Catch::Matchers::ContainsSubstring("metadata length changed during read"));
     CHECK(extended);
     CHECK(read.entry_opens == 0);
     CHECK(read.data_opens == 0);
@@ -316,5 +316,102 @@ TEST_CASE("Paimon limited planning preserves profile checks and cancellation",
     CHECK(read.entry_opens == 4);
   }
   CHECK(read.pool->CurrentUsage() == 0);
+  read.expect_refunded();
+}
+
+TEST_CASE("Paimon bills manifest roles from the bound snapshot",
+          "[paimon_cursor][paimon_planning_admission]")
+{
+  sirius::test::scoped_temp_directory temp;
+  fs::path table = fs::path(temp.directory) / "table";
+  fs::copy(fs::path(fixture_metadata().path), table, fs::copy_options::recursive);
+  auto const snapshot          = table / "snapshot/snapshot-2";
+  auto const manifests         = table / "manifest";
+  std::string const base_name  = "manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-0";
+  std::string const delta_name = "manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-1";
+  auto const fixtures =
+    fs::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/paimon_planning/admission";
+  std::ifstream file(snapshot);
+  REQUIRE(file.good());
+  std::ostringstream original;
+  original << file.rdbuf();
+  file.close();
+  planning_test read(table, 2);
+  SECTION("renaming a list cannot move its rows to the entry allowance")
+  {
+    std::string const alias = "manifest-alias";
+    auto json               = original.str();
+    auto const offset       = json.find(delta_name);
+    REQUIRE(offset != std::string::npos);
+    json.replace(offset, delta_name.size(), alias);
+    fs::rename(manifests / delta_name, manifests / alias);
+    std::ofstream edited(snapshot);
+    edited << json;
+    edited.close();
+    REQUIRE(edited.good());
+
+    read.limits.max_block_decompressed_bytes = 1 << 20;
+    read.limits.max_manifest_list_rows       = 1;
+    read.limits.max_manifest_entry_rows      = 100;
+    read.expect_refusal("max_manifest_list_rows");
+    CHECK(read.entry_opens == 1);  // The filename-only observer sees just the renamed list.
+    CHECK(read.list_opens == 1);
+  }
+  SECTION("an entry with a list-like name still uses the entry allowance")
+  {
+    REQUIRE(fs::copy_file(fixtures / "alias-entry-list.avro",
+                          manifests / delta_name,
+                          fs::copy_options::overwrite_existing));
+    fs::rename(manifests / "manifest-a1b91e17-ecd9-430e-83ea-7d63cefceed2-0",
+               manifests / "manifest-list-renamed-entry");
+    read.limits.max_block_decompressed_bytes = 1 << 20;
+    read.limits.max_manifest_entry_rows      = 1;
+    read.expect_refusal("max_manifest_entry_rows");
+    CHECK(read.opens_by_file.at("manifest-list-renamed-entry") == 1);
+  }
+  SECTION("an entry cannot reopen the already consumed list reference")
+  {
+    REQUIRE(fs::copy_file(fixtures / "reused-list-entry.avro",
+                          manifests / delta_name,
+                          fs::copy_options::overwrite_existing));
+    read.limits.max_block_decompressed_bytes = 1 << 20;
+    CHECK_THROWS_WITH(read.open(),
+                      Catch::Matchers::ContainsSubstring("reused a bound manifest list"));
+    CHECK(read.opens_by_file.at(base_name) == 1);
+    CHECK(read.data_opens == 0);
+    CHECK(read.pool->CurrentUsage() == 0);
+  }
+  SECTION("both snapshot references may open the same empty list")
+  {
+    std::string const empty = "manifest-list-6a60ecbc-f448-470d-9014-6ddc8f72bd0a-0";
+    REQUIRE(fs::copy_file(four_manifest_table() / "manifest" / empty, manifests / empty));
+    auto json = original.str();
+    for (auto const& name : {base_name, delta_name}) {
+      auto const offset = json.find(name);
+      REQUIRE(offset != std::string::npos);
+      json.replace(offset, name.size(), empty);
+    }
+    std::ofstream edited(snapshot);
+    edited << json;
+    edited.close();
+    REQUIRE(edited.good());
+    read.limits.max_snapshot_bytes      = fs::file_size(snapshot);
+    read.limits.max_manifest_list_rows  = 0;
+    read.limits.max_manifest_entry_rows = 0;
+    auto cursor                         = read.open();
+    REQUIRE(cursor);
+    CHECK(cursor->empty_at_open());
+    CHECK(cursor->planned_snapshot() == read.metadata.snapshot_id);
+    CHECK(read.opens_by_file.at(empty) == 2);
+    CHECK(read.entry_opens == 0);
+  }
+  SECTION("the numbered snapshot is admitted before it is parsed")
+  {
+    read.limits.max_snapshot_bytes           = fs::file_size(snapshot) - 1;
+    read.limits.max_block_decompressed_bytes = 1 << 20;
+    read.expect_refusal("max_snapshot_bytes");
+    CHECK(read.entry_opens == 0);
+    CHECK(read.list_opens == 0);
+  }
   read.expect_refunded();
 }
