@@ -12,32 +12,59 @@ import xml.etree.ElementTree as ET
 GROUPS = {
     "cursor": (
         "[paimon_cursor]",
-        20,
+        40,
         {
             "Paimon cursor reads retained snapshot from real append files",
+            "Paimon admits manifest metadata at exact cumulative limits",
+            "Paimon bills manifest roles from the bound snapshot",
+            "Paimon refuses planning pressure before reading data files",
+            "Paimon limited planning preserves profile checks and cancellation",
             "Paimon native rejects unsupported selectors before filesystem I/O",
             "Paimon native retires the supplied filesystem before its last module owner",
+            "Paimon returns an empty cursor for a verified numbered zero-split plan",
+            "Paimon ignores snapshot hint I/O errors across planning stop",
+            "Paimon ignores snapshot stream Close errors across planning stop",
+            "Paimon preserves a manifest read error before a refused planning open",
+            "Paimon planning stops between reads of an already open manifest",
+            "Paimon clean manifest I/O preserves coordinator stop at every observed boundary",
+            "Paimon admitted pool preserves backing for an outstanding SDK block",
+            "Paimon admitted quarantine retains the native module lifetime",
+            "Stock Paimon admitted pools retire on every reader exit",
+            "Stock Paimon admits native backing at the exact per-unit byte limit",
+            "Stock Paimon plan classifies a translated Avro arena refusal",
+            "Stock Paimon retains the selected manifest error despite a sibling arena refusal",
+            "Paimon observed planning stop takes priority over a manifest arena refusal",
         },
     ),
     "worker": (
         "[paimon_kind_profile],[paimon_worker_open_stop],[paimon_cancel_origin],"
-        "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain]",
-        10,
+        "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain],"
+        "[paimon_combined_worker]",
+        11,
         {
             "Paimon independent cancellations survive a coordinator normal stop",
             "Paimon honors an already stopped token on first producer entry",
             "Paimon driver preserves the first cancel origin at either entry gate",
+            "Paimon real planning stop preserves a causal error at the worker boundary",
         },
     ),
     "gpu": (
         "[paimon_worker_handoff],[paimon_native_gpu]",
-        2,
+        4,
         {
             "Paimon worker holds its next claim until detached data retires on another lane",
             "Paimon native lane detaches roots before GPU import and cancellation drain",
+            "Paimon admitted multi-file scan preserves backpressure through GPU retirement",
+            "Paimon Parquet I/O failure after one GPU handoff drains and allows reopen",
         },
     ),
-    "arrow": ("[arrow_driver]~[paimon_native_gpu]", 44, set()),
+    "arrow": (
+        "[arrow_driver]~[paimon_native_gpu]",
+        44,
+        {
+            "Arrow legacy pull interrupts after an observed stop follow coordinator intent"
+        },
+    ),
 }
 
 

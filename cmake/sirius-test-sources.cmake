@@ -3,6 +3,7 @@ set(TEST_SOURCES
     test/cpp/output/test_parquet_session.cpp
     test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
+    test/cpp/scan/test_admitted_arena.cpp
     test/cpp/scan/bench_parquet_footer_cache.cpp
     test/cpp/io/test_parquet_metadata_retention.cpp
     test/cpp/scan_manager/test_preparation_readiness.cpp
@@ -472,5 +473,6 @@ set(TEST_SOURCES
 
 if(SIRIUS_ENABLE_PAIMON_SDK)
   list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_batch_cursor.cpp
-       test/cpp/scan/test_paimon_batch_cursor_native.cpp)
+       test/cpp/scan/test_paimon_batch_cursor_native.cpp
+       test/cpp/scan/test_paimon_planning_admission.cpp)
 endif()
