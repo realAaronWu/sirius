@@ -1069,7 +1069,8 @@ Configure Sirius with `-DSIRIUS_ENABLE_PAIMON_SDK=ON`,
 `-DSIRIUS_PAIMON_ARROW_INCLUDE_DIR=<Arrow 17 include root>`. The latter must
 contain `arrow/c/abi.h` and can point to the matching Arrow install used to build
 Paimon. Tests load LocalFS, Avro and Parquet shared modules from the same Paimon
-installation. The runtime loader must resolve the matching core and C++ runtimes.
+installation. The runtime loader must resolve the matching core and C++ runtimes. The SDK-on
+build also requires the Zstandard CMake package and shared library.
 
 The component accepts ordinary managed append-only tables on the main branch.
 It rejects primary-key schemas, SDK system-table aliases, data evolution, and
@@ -1095,6 +1096,18 @@ When planning refuses I/O after a stop request, it preserves an earlier required
 filesystem failure. Without such a failure, the observed stop determines the
 result even if the SDK also reports a pool refusal. With no observed stop, the
 selected SDK error is classified at the planning boundary.
+
+The native environment can supply a planning limit bundle for local Avro
+metadata with manifest caching disabled. The planner charges list rows, entry
+rows, and single-file and cumulative input bytes before handing admitted buffers
+to the SDK. It also checks the output size declared by each Zstd frame. Each
+open is charged, including a repeated open of the same file. The limited path
+accepts uncompressed blocks and a single Zstd frame with known content size per
+compressed block. The read context uses the original filesystem.
+
+The bundle covers manifest input and object counts. SDK allocations for
+variable-length record fields, schema and snapshot parsing, codec workspace
+and reader scratch still require separate bounds.
 
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.

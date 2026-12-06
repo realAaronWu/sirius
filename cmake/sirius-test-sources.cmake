@@ -473,5 +473,6 @@ set(TEST_SOURCES
 
 if(SIRIUS_ENABLE_PAIMON_SDK)
   list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_batch_cursor.cpp
-       test/cpp/scan/test_paimon_batch_cursor_native.cpp)
+       test/cpp/scan/test_paimon_batch_cursor_native.cpp
+       test/cpp/scan/test_paimon_planning_admission.cpp)
 endif()

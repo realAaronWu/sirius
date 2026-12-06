@@ -1,6 +1,7 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 This
 # builds the native read boundary, not an authenticated/admitted SQL source.
 find_package(Paimon CONFIG REQUIRED)
+find_package(zstd CONFIG REQUIRED)
 if(NOT TARGET Paimon::paimon_shared)
   message(
     FATAL_ERROR
@@ -25,6 +26,6 @@ target_sources(
           src/op/scan/paimon/paimon_arrow_producer.cpp)
 target_include_directories(sirius_objects SYSTEM
                            PRIVATE "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
-target_link_libraries(sirius_objects PRIVATE Paimon::paimon_shared)
-target_link_libraries(sirius_core PRIVATE Paimon::paimon_shared)
-target_link_libraries(sirius_shared PRIVATE Paimon::paimon_shared)
+target_link_libraries(sirius_objects PRIVATE Paimon::paimon_shared zstd::libzstd_shared)
+target_link_libraries(sirius_core PRIVATE Paimon::paimon_shared zstd::libzstd_shared)
+target_link_libraries(sirius_shared PRIVATE Paimon::paimon_shared zstd::libzstd_shared)

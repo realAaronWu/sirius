@@ -15,6 +15,9 @@ GROUPS = {
         40,
         {
             "Paimon cursor reads retained snapshot from real append files",
+            "Paimon admits manifest metadata at exact cumulative limits",
+            "Paimon refuses planning pressure before reading data files",
+            "Paimon limited planning preserves profile checks and cancellation",
             "Paimon native rejects unsupported selectors before filesystem I/O",
             "Paimon native retires the supplied filesystem before its last module owner",
             "Paimon returns an empty cursor for a verified numbered zero-split plan",

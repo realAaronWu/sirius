@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace paimon {
@@ -27,11 +28,22 @@ class FileSystem;
 class MemoryPool;
 }  // namespace paimon
 namespace sirius::op::scan {
+// Per-plan limits for local, full-snapshot append-only Avro manifest reads.
+// Supplying no bundle retains the SDK default; zero admits none of the measured quantity.
+struct paimon_planning_limits {
+  uint64_t max_manifest_list_rows       = 0;
+  uint64_t max_manifest_entry_rows      = 0;
+  uint64_t max_manifest_bytes           = 0;
+  uint64_t max_manifest_file_bytes      = 0;
+  uint64_t max_block_decompressed_bytes = 0;
+};
+
 struct paimon_native_environment {
   // Destroy SDK-backed objects before releasing the module pin, including on early failure.
   std::shared_ptr<void> modules;
   std::shared_ptr<paimon::MemoryPool> pool;
   std::shared_ptr<paimon::FileSystem> filesystem;
+  std::optional<paimon_planning_limits> planning_limits = std::nullopt;
 };
 
 // Run on the serialized native lane, after provider authentication and resource admission.
