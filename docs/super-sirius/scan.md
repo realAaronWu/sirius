@@ -1070,7 +1070,8 @@ Configure Sirius with `-DSIRIUS_ENABLE_PAIMON_SDK=ON`,
 contain `arrow/c/abi.h` and can point to the matching Arrow install used to build
 Paimon. Tests load LocalFS, Avro and Parquet shared modules from the same Paimon
 installation. The runtime loader must resolve the matching core and C++ runtimes. The SDK-on
-build also requires the Zstandard CMake package and shared library.
+build also requires a Zstandard CMake package that provides a shared or static
+library target.
 
 The component accepts ordinary managed append-only tables on the main branch.
 It rejects primary-key schemas, SDK system-table aliases, data evolution, and
