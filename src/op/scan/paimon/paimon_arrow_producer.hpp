@@ -58,10 +58,18 @@ class paimon_arrow_producer final : public arrow_batch_producer {
  public:
   using read_factory = std::function<std::unique_ptr<paimon_batch_cursor>(
     int64_t max_rows, scan_manager::preparation_stop_token)>;
+  // Select deduplicate_primary_key only after certifying a batch deduplicate scan.
+  enum class row_kind_profile { append_only, deduplicate_primary_key };
+
   paimon_arrow_producer(materialization_program,
                         arrow_copy_limits,
                         read_factory,
                         bool require_attempt_receipts = false);
+  paimon_arrow_producer(materialization_program,
+                        arrow_copy_limits,
+                        read_factory,
+                        bool require_attempt_receipts,
+                        row_kind_profile);
   ~paimon_arrow_producer() override;
   scan_manager::preparation_execution_domain execution_domain() const noexcept override;
   arrow_producer_limits limits() const override;

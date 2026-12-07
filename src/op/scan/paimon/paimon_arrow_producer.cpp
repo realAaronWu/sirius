@@ -19,6 +19,8 @@
 #include "op/scan/arrow/arrow_input_copy.hpp"
 #include "transparent/replay_admission.hpp"
 
+#include <paimon/record_batch.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -111,7 +113,8 @@ std::shared_ptr<owned_arrow_batch> detach(ArrowSchema const& schema,
                                           ArrowArray const& array,
                                           materialization_program const& program,
                                           arrow_copy_limits const& bounds,
-                                          admitted_arrow_input admitted)
+                                          admitted_arrow_input admitted,
+                                          paimon_arrow_producer::row_kind_profile profile)
 {
   auto fields = program.input_types->size();
   if (!schema.format || std::strcmp(schema.format, "+s") || array.offset || array.null_count ||
@@ -127,9 +130,17 @@ std::shared_ptr<owned_arrow_batch> detach(ArrowSchema const& schema,
       kind.offset || kind.null_count || kind.length != array.length || kind.n_buffers != 2 ||
       !kind.buffers || (kind.length && !kind.buffers[1]))
     throw std::runtime_error("Paimon batch has no valid row-kind column");
-  auto kinds = static_cast<int8_t const*>(kind.buffers[1]);
-  for (int64_t row = 0; row < kind.length; ++row)
-    if (kinds[row] != 0) throw std::runtime_error("Paimon batch contains non-insert row kinds");
+  using row_kind    = ::paimon::RecordBatch::RowKind;
+  auto const* kinds = static_cast<int8_t const*>(kind.buffers[1]);
+  bool const deduplicate =
+    profile == paimon_arrow_producer::row_kind_profile::deduplicate_primary_key;
+  for (int64_t row = 0; row < kind.length; ++row) {
+    auto const value = static_cast<row_kind>(kinds[row]);
+    if (value == row_kind::INSERT || (deduplicate && value == row_kind::UPDATE_AFTER)) continue;
+    throw std::runtime_error(deduplicate
+                               ? "Paimon batch contains a row kind outside the deduplicate profile"
+                               : "Paimon batch contains non-insert row kinds");
+  }
   std::vector<ArrowSchema> projected(fields);
   std::vector<ArrowSchema*> schema_children(fields);
   for (size_t i = 0; i < fields; ++i) {
@@ -160,6 +171,9 @@ std::shared_ptr<owned_arrow_batch> detach(ArrowSchema const& schema,
 struct paimon_arrow_producer::impl {
   enum class stop_origin { none, driver, independent };
 
+  explicit impl(row_kind_profile profile) : profile(profile) {}
+
+  row_kind_profile const profile;
   materialization_program program;
   arrow_copy_limits bounds;
   read_factory open;
@@ -218,7 +232,20 @@ paimon_arrow_producer::paimon_arrow_producer(materialization_program program,
                                              arrow_copy_limits bounds,
                                              read_factory open,
                                              bool require_attempt_receipts)
-  : impl_(std::make_unique<impl>())
+  : paimon_arrow_producer(std::move(program),
+                          bounds,
+                          std::move(open),
+                          require_attempt_receipts,
+                          row_kind_profile::append_only)
+{
+}
+
+paimon_arrow_producer::paimon_arrow_producer(materialization_program program,
+                                             arrow_copy_limits bounds,
+                                             read_factory open,
+                                             bool require_attempt_receipts,
+                                             row_kind_profile profile)
+  : impl_(std::make_unique<impl>(profile))
 {
   if (!program.contract || !program.generation || !program.input_types || !open ||
       bounds.max_rows <= 0 || bounds.max_rows > std::numeric_limits<cudf::size_type>::max() ||
@@ -290,7 +317,7 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
     bool data = impl_->cursor->consume(
       stop, impl_->bounds.max_rows, [&](ArrowSchema const& schema, ArrowArray const& array) {
         impl_->check_stop(stop);
-        output = detach(schema, array, impl_->program, impl_->bounds, admitted);
+        output = detach(schema, array, impl_->program, impl_->bounds, admitted, impl_->profile);
       });
     impl_->check_stop(stop);
     if (!data) {

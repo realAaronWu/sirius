@@ -3000,19 +3000,32 @@ class native_kind_reader final : public ::paimon::BatchReader {
   std::shared_ptr<native_read_script> script_;
 };
 
+auto open_scripted_paimon(std::shared_ptr<native_read_script> script)
+{
+  return [script = std::move(script)](int64_t, sm::preparation_stop_token stop) {
+    script->stop = stop;
+    return std::make_unique<paimon_batch_cursor>(std::make_unique<native_kind_reader>(script),
+                                                 script,
+                                                 sirius::op::scan::detail::paimon_pool_probe{},
+                                                 std::nullopt);
+  };
+}
+
 auto scripted_paimon(std::shared_ptr<native_read_script> script,
                      arrow_copy_limits limits = {3, 8192, 8192})
 {
   return std::make_shared<paimon_arrow_producer>(
+    integer_program(), limits, open_scripted_paimon(std::move(script)));
+}
+
+auto scripted_deduplicate_paimon(std::shared_ptr<native_read_script> script)
+{
+  return std::make_shared<paimon_arrow_producer>(
     integer_program(),
-    limits,
-    [script = std::move(script)](int64_t, sm::preparation_stop_token stop) {
-      script->stop = stop;
-      return std::make_unique<paimon_batch_cursor>(std::make_unique<native_kind_reader>(script),
-                                                   script,
-                                                   sirius::op::scan::detail::paimon_pool_probe{},
-                                                   std::nullopt);
-    });
+    arrow_copy_limits{3, 8192, 8192},
+    open_scripted_paimon(std::move(script)),
+    false,
+    paimon_arrow_producer::row_kind_profile::deduplicate_primary_key);
 }
 
 struct native_worker_run {
@@ -3132,6 +3145,73 @@ TEST_CASE("Paimon row-kind must be a live plain leaf before any copy", "[paimon_
                             : "Paimon batch has no valid row-kind column";
   CHECK_THROWS_WITH(h.next(), message);
   CHECK(input->releases == 2);
+  CHECK(h.backing.seen->allocations == 0);
+  CHECK_THROWS(h.next());
+  CHECK(script->reads == 1);
+  producer->close();
+  CHECK(h.ledger->tracked_units() == 0);
+}
+
+TEST_CASE("Paimon deduplicate publishes visible update-after rows", "[paimon_m2_kind]")
+{
+  auto batch      = std::make_shared<native_kind_tree>(-1);
+  batch->kinds[1] = 2;  // stock SDK RecordBatch::RowKind::UPDATE_AFTER
+  auto script     = std::make_shared<native_read_script>();
+  script->batches = {batch};
+  harness h(scripted_deduplicate_paimon(script), integer_program(), false);
+  std::vector<int64_t> published_rows;
+  native_worker_run run;
+  run.coordinator.add_source(run.source(*h.driver));
+  run.coordinator.after_publication_for_testing([&](auto, auto const& metadata, auto) {
+    auto const& input = dynamic_cast<owned_arrow_scan_info const&>(*metadata);
+    published_rows.push_back(input.rootless() ? -1 : input.batch()->row_count());
+  });
+  run.start();
+  REQUIRE(run.until([&] { return run.quiescent(); }));
+  if (auto failure = run.completion.terminal_error()) std::rethrow_exception(failure);
+  CHECK(published_rows == std::vector<int64_t>{3});
+  CHECK(h.backing.seen->allocations == 1);
+  check_native_retirement(*script, 2, 2);
+  check_native_ledger(h);
+}
+
+TEST_CASE("Paimon rejects an invalid row kind before copying or publishing the batch",
+          "[paimon_m2_kind]")
+{
+  // The unsupported entry is last, after valid rows, to detect partial publication.
+  const auto bad_kind = GENERATE(int8_t{1}, int8_t{3}, int8_t{-1}, int8_t{127});
+  CAPTURE(static_cast<int>(bad_kind));
+  auto batch      = std::make_shared<native_kind_tree>(-1);
+  batch->kinds[1] = 2;
+  batch->kinds[2] = bad_kind;
+  auto script     = std::make_shared<native_read_script>();
+  script->batches = {batch};
+  harness h(scripted_deduplicate_paimon(script), integer_program(), false);
+  unsigned publications = 0;
+  native_worker_run run;
+  run.coordinator.add_source(run.source(*h.driver));
+  run.coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
+  run.start();
+  REQUIRE(run.until([&] { return run.quiescent(); }));
+  REQUIRE(run.completion.terminal_error());
+  CHECK_THROWS_WITH(std::rethrow_exception(run.completion.terminal_error()),
+                    "Paimon batch contains a row kind outside the deduplicate profile");
+  CHECK(publications == 0);
+  CHECK(h.backing.seen->allocations == 0);
+  check_native_retirement(*script, 1, 2);
+  check_native_ledger(h);
+}
+
+TEST_CASE("Paimon append continues to reject update-after", "[paimon_m2_kind]")
+{
+  auto batch      = std::make_shared<native_kind_tree>(-1);
+  batch->kinds[1] = 2;
+  auto script     = std::make_shared<native_read_script>();
+  script->batches = {batch};
+  auto producer   = scripted_paimon(script);
+  harness h(producer, integer_program(), false);
+  CHECK_THROWS_WITH(h.next(), "Paimon batch contains non-insert row kinds");
+  CHECK(batch->releases == 2);
   CHECK(h.backing.seen->allocations == 0);
   CHECK_THROWS(h.next());
   CHECK(script->reads == 1);
