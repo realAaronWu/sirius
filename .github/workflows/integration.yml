@@ -26,6 +26,9 @@ on:
       - "test/cpp/utils/sirius_test_env.*"
       - "test/cpp/utils/test_paths.hpp"
       - "test/scripts/*paimon_sdk*"
+  # Exercise the default branch weekly without rebuilding the SDK on every push.
+  schedule:
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -86,7 +89,7 @@ jobs:
             echo "PAIMON_CI_ROOT=$ci_root"
             echo "REPORT_DIR=$REPORT_DIR"
           } >> "$GITHUB_ENV"
-          python -m unittest discover -s test/scripts -p 'test_paimon_sdk*.py' -v
+          (cd test/scripts && python -m unittest -v test_paimon_sdk_paths test_paimon_sdk_reports)
           echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
           {
             printf 'Sirius %s\n' "$(git rev-parse HEAD)"
@@ -193,6 +196,7 @@ jobs:
           if-no-files-found: error
           # Failed-job reruns reuse the build. Full reruns publish a fresh bundle.
           overwrite: true
+          retention-days: 1
 
       - name: Record sccache statistics
         if: always() && steps.sccache.outcome == 'success'
@@ -205,6 +209,7 @@ jobs:
           name: paimon-sdk-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.REPORT_DIR }}
           if-no-files-found: error
+          retention-days: 14
 
   sdk-on:
     name: SDK-on (Linux x64, CUDA 13)
@@ -281,6 +286,7 @@ jobs:
           name: paimon-sdk-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.REPORT_DIR }}
           if-no-files-found: error
+          retention-days: 14
 
   integration:
     needs: [build, sdk-on]
