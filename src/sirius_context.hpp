@@ -138,7 +138,7 @@ class SiriusConnectionState : public ClientContextState {
     if (is_internal_query_active()) return;
     pinned_update_guard_.reset();
     execution_options.reset();
-    gpu_rewrite_ = gpu_rewrite::none;
+    gpu_rewrite_  = gpu_rewrite::none;
     bound_paimon_ = false;
   }
 

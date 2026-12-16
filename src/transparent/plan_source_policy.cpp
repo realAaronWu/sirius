@@ -60,7 +60,7 @@ void classify(plan_source_policy& policy,
   // may be the only evidence that a query has a binding we cannot reconstruct.
   auto& result         = policy.scans.emplace_back();
   result.function_name = function.GetName().GetIdentifierName();
-  auto const* entry = planner::lookup_connector(function, bind, context);
+  auto const* entry    = planner::lookup_connector(function, bind, context);
   if (entry) {
     result.source             = entry->byte_source;
     result.permits_cpu_replay = entry->permits_cpu_replay;
