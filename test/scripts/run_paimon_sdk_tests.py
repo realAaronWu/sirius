@@ -30,13 +30,18 @@ IMPORT_CASES = {
     "Paimon SDK detached inputs retire after a downstream failure",
 }
 
+ARROW_STOP_CASES = {
+    "Qualified Arrow preserves independent cancellation before and during next",
+    "Arrow in-flight reads preserve coordinator stop intent",
+}
+
 # Extra tests with these tags must also execute. The common Arrow suite is
 # independent of the optional SDK and guards its effect on the linked binary.
 GROUPS = {
     "plan": ("[paimon_append_plan]", len(PLAN_CASES), PLAN_CASES),
     "oracle": ("[paimon_sdk_oracle]", len(ORACLE_CASES), ORACLE_CASES),
     "import": ("[paimon_sdk_arrow]", len(IMPORT_CASES), IMPORT_CASES),
-    "arrow": ("[arrow_driver]", 44, set()),
+    "arrow": ("[arrow_driver]", 44, ARROW_STOP_CASES),
 }
 
 
