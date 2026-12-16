@@ -51,12 +51,15 @@ std::string plan_source_policy::reason() const
 }
 
 namespace {
-scan_source_policy classify(duckdb::BoundTableFunction const& function,
-                            duckdb::FunctionData const* bind,
-                            duckdb::ClientContext& context)
+void classify(plan_source_policy& policy,
+              duckdb::BoundTableFunction const& function,
+              duckdb::FunctionData const* bind,
+              duckdb::ClientContext& context)
 {
-  scan_source_policy result{
-    function.GetName().GetIdentifierName(), byte_source_class::unclassified, true, ""};
+  // A failed inventory must not hide the scan name. With the optimizer off, this
+  // may be the only evidence that a query has a binding we cannot reconstruct.
+  auto& result         = policy.scans.emplace_back();
+  result.function_name = function.GetName().GetIdentifierName();
   auto const* entry = planner::lookup_connector(function, bind, context);
   if (entry) {
     result.source             = entry->byte_source;
@@ -87,7 +90,6 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
       }
     }
   }
-  return result;
 }
 // Keep discovering siblings so an incomplete node cannot hide another source's S3 veto.
 template <class F>
@@ -110,7 +112,7 @@ void walk(duckdb::LogicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
       auto const& get = node.Cast<duckdb::LogicalGet>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      classify(policy, get.function, get.bind_data.get(), context);
     }
   });
   for (auto const& child : node.children) {
@@ -125,7 +127,7 @@ void walk(duckdb::PhysicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
       auto const& get = node.Cast<duckdb::PhysicalTableScan>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      classify(policy, get.function, get.bind_data.get(), context);
     }
   });
   discover(policy, [&] {

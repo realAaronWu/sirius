@@ -10,6 +10,9 @@ or fails with `missing_split_eligibility` if fallback is off. The existing
 whole-query replay checks still apply. The SDK-off build keeps the existing
 planning path and rejects attempts to enable the setting.
 
+This check covers local transparent SELECTs. It does not change distributed
+planning or DuckDB's own rebind rules for prepared execution.
+
 ## Reproduce
 
 Run from the repository root with the standard GPU test environment. Use
@@ -21,6 +24,20 @@ case alone so the extension is loaded only into its own process. It checks
 the checked-in append table at snapshots 1 and 2, a filter-only amount
 column and a two-scan join. It also checks the identical join with GPU
 execution disabled. Neither case installs extensions.
+
+For Linux amd64 and DuckDB v2.0.1 (8d78114e), use the matching DuckDB CLI
+and run the following once before testing. Verify the version and platform
+before installation and check the extension file against the tested build.
+The extension must load with signature checks enabled.
+
+```sh
+duckdb -init /dev/null -c "SELECT version(); PRAGMA platform;"
+duckdb -init /dev/null -c "INSTALL paimon FROM community; LOAD paimon; SELECT extension_version, installed_from FROM duckdb_extensions() WHERE extension_name='paimon';"
+echo "79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed  $HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension" | sha256sum -c -
+```
+
+The tested Community build is v0.1.4-cyanoptera. A different artifact needs
+its own validation.
 
 ```sh
 set -eu

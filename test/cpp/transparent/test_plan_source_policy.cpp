@@ -370,6 +370,8 @@ TEST_CASE("Source policy treats failed node extraction as incomplete",
   REQUIRE_FALSE(policy.discovery_complete);
   REQUIRE_FALSE(policy.cpu_replay_permitted());
   REQUIRE(policy.reason().find("incomplete") != std::string::npos);
+  REQUIRE(policy.scans.size() == 1);
+  CHECK(policy.scans.front().function_name == "broken");
   REQUIRE(policy.discovery_error);
   std::string discovery_message = !bind.file_list ? "Missing bound file list"
                                   : non_standard  ? "non-standard exception"
@@ -1353,15 +1355,20 @@ TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
       FAIL("incomplete discovery must refuse execution");
     },
     bind_precedence_source));
-  precedence_non_standard = false;
-  precedence_bind_count   = 0;
-  precedence_replan_error = "generic";
   fixture.run_ok("SET gpu_execution=true");
   fixture.run_ok("SET enable_paimon_gpu=true");
   fixture.run_ok("SET enable_duckdb_fallback=true");
-  CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("inventory extraction failed") !=
-        std::string::npos);
-  CHECK(precedence_bind_count == 1);
+  for (bool optimize : {true, false}) {
+    CAPTURE(optimize);
+    fixture.run_ok(optimize ? "PRAGMA enable_optimizer" : "PRAGMA disable_optimizer");
+    precedence_non_standard = false;
+    precedence_bind_count   = 0;
+    precedence_replan_error = "generic";
+    CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("inventory extraction failed") !=
+          std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  }
+  fixture.run_ok("PRAGMA enable_optimizer");
   fixture.run_ok("SELECT 42");
 }
 #endif
@@ -1385,7 +1392,8 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
            ", snapshot_from_id=" + std::to_string(snapshot) + ") WHERE amount >= 5.00";
   };
-  auto join = "SELECT x.id FROM (" + scan(1) + ") x JOIN (" + scan(2) + ") y ON x.id=y.id";
+  // Reusing either snapshot or swapping the scans changes this result.
+  auto join = "SELECT x.id*10+y.id AS id FROM (" + scan(1) + ") x CROSS JOIN (" + scan(2) + ") y";
   auto rows = [&](std::string const& sql, std::vector<std::vector<std::string>> const& expected) {
     auto result = con.Query(sql);
     REQUIRE_FALSE(result->HasError());
@@ -1395,7 +1403,8 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   };
   rows(scan(1), {{"1"}, {"1"}});
   rows(scan(2), {{"1"}, {"1"}, {"3"}});
-  auto const four = std::vector<std::vector<std::string>>(4, {"1"});
+  std::vector<std::vector<std::string>> const expected{
+    {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
   fixture.run_ok("SET enable_duckdb_fallback=false");
   CHECK(fixture.query_error(join).find("Table function 'paimon_scan' is not supported in Sirius") !=
         std::string::npos);
@@ -1407,8 +1416,10 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(denied->GetError().find("missing_split_eligibility") != std::string::npos);
   CHECK_THROWS(denied->Fetch());
   fixture.run_ok("SET enable_duckdb_fallback=true");
+  rows(scan(1), {{"1"}, {"1"}});
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
   auto before = context->get_transparent_execution_stats();
-  rows(join, four);
+  rows(join, expected);
   auto after = context->get_transparent_execution_stats();
   CHECK(after.fallbacks == before.fallbacks + 1);
   CHECK(after.fallback_replans == before.fallback_replans);
@@ -1416,5 +1427,5 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("SET enable_duckdb_fallback=false");
 #endif
   fixture.run_ok("SET gpu_execution=false");
-  rows(join, four);
+  rows(join, expected);
 }
