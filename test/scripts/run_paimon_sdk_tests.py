@@ -18,10 +18,22 @@ PLAN_CASES = {
     "Paimon preserves corrupt input failures through later refusals and reopens",
 }
 
+ORACLE_CASES = {
+    "Paimon SDK append batches survive reader close at the bound snapshot",
+    "Paimon SDK optimized PK planning omits a live row at the same snapshot",
+}
+IMPORT_CASES = {
+    "Paimon SDK detached batches preserve values and nulls through Arrow import",
+    "Paimon SDK detached stream cancels before the next Arrow import",
+    "Paimon SDK detached inputs retire after a downstream failure",
+}
+
 # Extra tests with these tags must also execute. The common Arrow suite is
 # independent of the optional SDK and guards its effect on the linked binary.
 GROUPS = {
     "plan": ("[paimon_append_plan]", len(PLAN_CASES), PLAN_CASES),
+    "oracle": ("[paimon_sdk_oracle]", len(ORACLE_CASES), ORACLE_CASES),
+    "import": ("[paimon_sdk_arrow]", len(IMPORT_CASES), IMPORT_CASES),
     "arrow": ("[arrow_driver]", 44, set()),
 }
 
