@@ -1,6 +1,7 @@
 target_sources(
   sirius_objects
   PRIVATE gpu_plan_validation.cpp
+          paimon_sql_policy.cpp
           plan_source_policy.cpp
           read_view_registry.cpp
           replay_admission.cpp

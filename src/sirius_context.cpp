@@ -48,6 +48,7 @@
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
 #include "transparent/gpu_plan_validation.hpp"
+#include "transparent/paimon_sql_policy.hpp"
 #include "transparent/physical_sirius_execution.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -2501,6 +2502,23 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   auto source_policy = prepared.physical_plan ? sirius::transparent::derive_plan_source_policy(
                                                   prepared.physical_plan->Root(), context)
                                               : sirius::transparent::plan_source_policy{{}, false};
+
+#ifdef SIRIUS_ENABLE_PAIMON_SDK
+  // Never parse the SQL again for a retained scan. That could select a newer snapshot.
+  if ((conn_state && conn_state->has_bound_paimon()) ||
+      sirius::transparent::contains_paimon_scan(source_policy)) {
+    auto const route = sirius::transparent::check_paimon_route(
+      context, source_policy, current_query_sql, duckdb_fallback_enabled(context));
+    if (conn_state && conn_state->plan_rewritten()) {
+      throw NotImplementedException("Cannot replay a rewritten Paimon plan");
+    }
+    if (route == sirius::transparent::paimon_route::missing_split_eligibility) {
+      record_transparent_fallback();
+      SIRIUS_LOG_INFO("Transparent execution fallback (Paimon): missing_split_eligibility");
+    }
+    return RebindQueryInfo::DO_NOT_REBIND;
+  }
+#endif
 
   if (!logical_plan) {
     if (current_query_sql.empty()) { return leave_to_duckdb(); }

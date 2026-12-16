@@ -61,6 +61,7 @@
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
 #include "telemetry/nvtx.hpp"
+#include "transparent/paimon_sql_policy.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -4237,6 +4238,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     Value::DOUBLE(operator_defaults.mark_join_build_switch_ratio),
     SetMarkJoinBuildSwitchRatio);
 
+  sirius::transparent::register_paimon_option(config);
   config.AddExtensionOption(
     "gpu_execution",
     "Whether to transparently intercept SQL queries and execute them on GPU",

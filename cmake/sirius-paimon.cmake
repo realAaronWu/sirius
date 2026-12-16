@@ -20,6 +20,7 @@ if(NOT TARGET Paimon::paimon_shared)
       "Paimon SDK components require the shared Paimon::paimon_shared target")
 endif()
 
+target_compile_definitions(sirius_objects PRIVATE SIRIUS_ENABLE_PAIMON_SDK=1)
 target_sources(sirius_objects PRIVATE src/op/scan/paimon/paimon_append_plan.cpp)
 target_link_libraries(sirius_objects PRIVATE Paimon::paimon_shared
                                              ${_sirius_paimon_zstd})

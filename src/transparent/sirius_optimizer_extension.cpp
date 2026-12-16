@@ -28,6 +28,7 @@
 #include "planner/subquery_aggregate_reuse.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "transparent/paimon_sql_policy.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
@@ -309,6 +310,13 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   // After the statistics, which give Parquet scans the row counts one rewrite's size guard reads;
   // before the proofs, which describe the plan the built-in optimizers will receive. A query that
   // Sirius turns down later is planned again without the rewrites (`mark_plan_rewritten`).
+#ifdef SIRIUS_ENABLE_PAIMON_SDK
+  if (headed_to_gpu && (conn_state->has_bound_paimon() || contains_paimon_scan(plan))) {
+    conn_state->mark_bound_paimon();
+    conn_state->stage_cte_reader_proofs(nullptr);
+    return;
+  }
+#endif
   if (headed_to_gpu && rewrite_delim_ctes(input, plan)) { conn_state->mark_plan_rewritten(); }
   // DuckDB clears its delim-CTE restriction proof before this hook runs, and never sets it for
   // Parquet scans. Re-derive it before the built-in optimizers restructure the delim CTEs; the
@@ -501,6 +509,14 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
   // The second planning pass of a query Sirius has already left to DuckDB: nothing to capture.
   if (conn_state->replanning_for_cpu()) { return; }
   if (!gpu_execution_enabled(context) || !ctx->is_initialized()) { return; }
+
+#ifdef SIRIUS_ENABLE_PAIMON_SDK
+  // A table-function copy can rebind the latest snapshot. Keep this exact CPU plan.
+  if (conn_state->has_bound_paimon() || contains_paimon_scan(*plan)) {
+    conn_state->mark_bound_paimon();
+    return;
+  }
+#endif
 
   // Copy the optimized plan into THIS connection's per-connection state,
   // stamped with the current planning generation. OnFinalizePrepare will

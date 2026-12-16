@@ -1322,3 +1322,99 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
   check_runtime_failure_fallback("QueryBegin: transparent_execution");
 }
 #endif
+
+TEST_CASE("Paimon GPU planning is opt-in and requires the SDK", "[integration][paimon_sql_policy]")
+{
+  sirius::test::GpuExecutionFixture fixture;
+  auto result = fixture.con->Query("SELECT current_setting('enable_paimon_gpu')");
+  REQUIRE_FALSE(result->HasError());
+  REQUIRE_FALSE(result->Collection().GetValue(0, 0).GetValue<bool>());
+  CHECK_FALSE(fixture.query_error("SET GLOBAL enable_paimon_gpu=true").empty());
+#ifdef SIRIUS_PAIMON_TEST_DATA
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  fixture.run_ok("RESET enable_paimon_gpu");
+#else
+  CHECK(fixture.query_error("SET enable_paimon_gpu=true").find("SIRIUS_ENABLE_PAIMON_SDK") !=
+        std::string::npos);
+#endif
+}
+
+#ifdef SIRIUS_PAIMON_TEST_DATA
+TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
+          "[integration][paimon_sql_policy]")
+{
+  // This name-only stand-in may veto acceleration, but must never be trusted as a provider.
+  sirius::test::GpuExecutionFixture fixture;
+  duckdb::ExtensionLoader loader(*fixture.con->context->db, "incomplete_paimon");
+  loader.RegisterFunction(duckdb::TableFunction(
+    "paimon_scan",
+    {},
+    [](duckdb::ClientContext&, duckdb::TableFunctionInput&, duckdb::DataChunk&) {
+      FAIL("incomplete discovery must refuse execution");
+    },
+    bind_precedence_source));
+  precedence_non_standard = false;
+  precedence_bind_count   = 0;
+  precedence_replan_error = "generic";
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("inventory extraction failed") !=
+        std::string::npos);
+  CHECK(precedence_bind_count == 1);
+  fixture.run_ok("SELECT 42");
+}
+#endif
+
+// Run alone with an installed, signed DuckDB Paimon extension. No installation or network access.
+TEST_CASE("Bound Paimon joins keep their original rows or fail before execution",
+          "[.][integration][paimon_signed_sql]")
+{
+  sirius::test::GpuExecutionFixture fixture;
+  auto& con = *fixture.con;
+  fixture.run_ok("SET autoinstall_known_extensions=false");
+  fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("LOAD paimon");
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  auto table = std::filesystem::path(__FILE__).parent_path().parent_path() /
+               "integration/data/paimon_conformance/warehouse/reference.db/append_basic";
+  auto scan = [&](int snapshot) {
+    return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+           ", snapshot_from_id=" + std::to_string(snapshot) + ") WHERE amount >= 5.00";
+  };
+  auto join = "SELECT x.id FROM (" + scan(1) + ") x JOIN (" + scan(2) + ") y ON x.id=y.id";
+  auto rows = [&](std::string const& sql, std::vector<std::vector<std::string>> const& expected) {
+    auto result = con.Query(sql);
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 1);
+    REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result) == expected);
+  };
+  rows(scan(1), {{"1"}, {"1"}});
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  auto const four = std::vector<std::vector<std::string>>(4, {"1"});
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  CHECK(fixture.query_error(join).find("Table function 'paimon_scan' is not supported in Sirius") !=
+        std::string::npos);
+#ifdef SIRIUS_PAIMON_TEST_DATA
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  auto denied = con.Query(join);
+  REQUIRE(denied->HasError());
+  CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+  CHECK(denied->GetError().find("missing_split_eligibility") != std::string::npos);
+  CHECK_THROWS(denied->Fetch());
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  auto before = context->get_transparent_execution_stats();
+  rows(join, four);
+  auto after = context->get_transparent_execution_stats();
+  CHECK(after.fallbacks == before.fallbacks + 1);
+  CHECK(after.fallback_replans == before.fallback_replans);
+  CHECK(after.executions == before.executions);
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+#endif
+  fixture.run_ok("SET gpu_execution=false");
+  rows(join, four);
+}
